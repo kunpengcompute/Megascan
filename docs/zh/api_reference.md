@@ -1,6 +1,11 @@
 # API参考<a name="ZH-CN_TOPIC_0000002522230512"></a>
 
-公开头文件位于`ms/include`。Database接口包含在`ms.h`中；使用handler兼容接口时按需包含`ms_handler.h`、`ms_rule.h`、`ms_compile.h`和`ms_runtime.h`；自定义内存分配器包含`ms_allocator.h`。
+本文档介绍API参考，涵盖Database编译、扫描、流处理、动态删除、Handler兼容、组合辅助、逻辑表达式、内存分配器及并发约束等接口，适用于需要使用Megascan库API的开发者。
+
+>![](public_sys-resources/icon-note.gif) **说明：**
+>
+>`MS_MATCHER_TYPE_MAX`是枚举边界值，不能作为匹配引擎类型传入接口。
+>公开头文件位于`ms/include`。Database接口包含在`ms.h`中；使用handler兼容接口时按需包含`ms_handler.h`、`ms_rule.h`、`ms_compile.h`和`ms_runtime.h`；自定义内存分配器包含`ms_allocator.h`。
 
 ## 数据结构说明<a name="ZH-CN_TOPIC_0000002522070512"></a>
 

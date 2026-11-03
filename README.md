@@ -1,5 +1,7 @@
 # Megascan介绍<a name="ZH-CN_TOPIC_0000002553148843"></a>
 
+本文档介绍Megascan，提供面向大规模规则集的高性能多模匹配能力，适用于需要大规模规则匹配的用户。
+
 ## 最新消息
 
 \[2026-09-30\]: 发布Megascan 1.0.0，提供面向大规模规则集的高性能多模式匹配能力。
@@ -16,10 +18,9 @@ Megascan是面向大规模规则集的多模式匹配库，结合Hash算法与AC
 |组合规则增量求值技术|通过普通规则到组合规则的反向索引，仅计算本次命中所影响的组合关系，减少大规模组合规则场景中的无效遍历。|
 |跨分片状态复用技术|通过stream保存自动机和组合规则状态，并复用scratch工作区，使连续数据能够跨任意输入分片完成匹配。|
 
-
 ## 目录结构<a name="ZH-CN_TOPIC_0000002522188896"></a>
 
-```
+```text
 ├── ms                                            # Megascan源文件目录
 │   ├── include/                                  # Megascan公开头文件目录
 │   ├── src                                       # Megascan源码实现目录
@@ -47,16 +48,13 @@ Megascan是面向大规模规则集的多模式匹配库，结合Hash算法与AC
 └── ...                                           # 其他根级文件
 ```
 
-
 ## 版本说明<a name="ZH-CN_TOPIC_0000002553148847"></a>
 
-每个版本的特性变更详细信息，具体请参见[《版本说明书》](./docs/zh/release_notes.md)。
-
+每个版本的特性变更详细信息，具体请参见《[版本说明书](./docs/zh/release_notes.md)》。
 
 ## 环境部署<a name="ZH-CN_TOPIC_0000002522028894"></a>
 
-介绍Megascan的环境依赖、安装方式和编译方法，具体请参见[《安装指南》](./docs/zh/installation_guide.md)。
-
+介绍Megascan的环境依赖、安装方式和编译方法，具体请参见《[安装指南](./docs/zh/installation_guide.md)》。
 
 ## 学习文档<a name="ZH-CN_TOPIC_0000002553028853"></a>
 
@@ -67,22 +65,19 @@ Megascan是面向大规模规则集的多模式匹配库，结合Hash算法与AC
 |[快速入门](./docs/zh/quick_start.md)|提供快速上手验证指导。|
 |[API参考](./docs/zh/api_reference.md)|提供Megascan特性相关接口说明及定义等。|
 
-
-
 ## 安全声明<a name="ZH-CN_TOPIC_0000002522228298"></a>
 
 通过安全检查与加固提高系统或网络的安全性和稳定性，防止黑客攻击、数据泄露、系统崩溃等问题的发生。同时，也可以满足法规和合规要求，保护用户隐私和信息安全。
 
 **缓冲区溢出安全保护<a name="section14653204420151"></a>**
 
-为阻止缓冲区溢出攻击，建议使用ASLR（Address space layout randomization）技术，通过对堆、栈、共享库映射等线性区布局的随机化，增加攻击者预测目的地址的难度，防止攻击者直接定位攻击代码位置。该技术可作用于堆、栈、内存映射区（mmap基址、shared libraries、vdso页）。
+为阻止缓冲区溢出攻击，建议使用ASLR（Address space layout randomization，地址空间布局随机化）技术，通过对堆、栈、共享库映射等线性区布局的随机化，增加攻击者预测目的地址的难度，防止攻击者直接定位攻击代码位置。该技术可作用于堆、栈、内存映射区（mmap基址、shared libraries、vdso页）。
 
 开启方式：
 
 ```bash
 echo 2 >/proc/sys/kernel/randomize_va_space
 ```
-
 
 ## 贡献声明<a name="ZH-CN_TOPIC_0000002553148851"></a>
 
@@ -103,7 +98,6 @@ echo 2 >/proc/sys/kernel/randomize_va_space
     8. 当您的PR获得足够数量的检视者批准后，Committer会进行最终审核。
     9. 审核和测试通过后，CI会将您的PR合并入到项目的主干分支。
 
-
 ## 免责声明<a name="ZH-CN_TOPIC_0000002522188894"></a>
 
 **致Megascan使用者**
@@ -120,9 +114,14 @@ echo 2 >/proc/sys/kernel/randomize_va_space
 
 如果您不希望您的数据集等信息在Megascan中被提及，或希望更新Megascan中有关的描述，请在GitCode提交Issue，我们将根据您的Issue要求删除或更新您相关描述。衷心感谢您对Megascan的理解和贡献。
 
-
 ## License<a name="ZH-CN_TOPIC_0000002522028888"></a>
 
 本项目采用木兰宽松许可证第2版（Mulan PSL v2），具体请参见[LICENSE](LICENSE)文件。
 
 本项目的文档采用CC BY 4.0许可证，具体请参见[LICENSE](docs/LICENSE)文件。
+
+## 修订记录
+
+| 文档版本 | 发布日期 | 修改说明 |
+| --- | --- | --- |
+| 01 | 2026-09-30 | 第一次正式发布。 |
