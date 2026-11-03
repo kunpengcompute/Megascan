@@ -6,7 +6,7 @@
 
 ## 操作步骤
 
-### 1. 准备示例程序
+### 准备示例程序
 
 在Megascan源码根目录创建`quick_start.c`：
 
@@ -68,7 +68,7 @@ cleanup:
 
 普通规则`abc`和`def`设置`MS_FLAG_QUIET`，参与组合逻辑但不单独上报。组合规则`101&102`引用规则ID；输入同时命中两条普通规则时，上报组合规则ID `1001`。
 
-### 2. 编译Megascan
+### 编译Megascan
 
 源码构建场景下，执行：
 
@@ -91,7 +91,7 @@ libms.so: OK
 ms.h: OK
 ```
 
-### 3. 编译示例程序
+### 编译示例程序
 
 使用源码构建产物：
 
@@ -112,7 +112,7 @@ gcc quick_start.c -o quick_start \
   -lms -pthread
 ```
 
-### 4. 运行并检查结果
+### 运行并检查结果
 
 ```bash
 ./quick_start
@@ -136,7 +136,7 @@ echo $?
 export LD_LIBRARY_PATH="$PWD/output/lib:${LD_LIBRARY_PATH:-}"
 ```
 
-### 5. 运行Stream示例
+### 运行Stream示例
 
 源码目录中的`examples/stream_demo.c`用于验证Stream模式。完成Megascan源码编译后，在源码根目录执行：
 
