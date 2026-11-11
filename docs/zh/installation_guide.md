@@ -211,7 +211,7 @@ Cleaning up / removing...
 
     回显示例：
 
-    ```text
+    ```output
     output/boostkit-ms-release-1.0.0.oe2203.aarch64.rpm
     ```
 
