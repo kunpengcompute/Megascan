@@ -22,6 +22,7 @@
 #include "ms_handler.h"
 #include "ms_rule.h"
 #include "ms_runtime.h"
+#include "../baseline_engine.h"
 
 #define CORPUS_MAGIC 0x4d534243u
 #define CORPUS_VERSION 1u
@@ -117,6 +118,11 @@ typedef struct {
 
 typedef struct {
     algorithm_t algorithm;
+    const char *engine;
+    demo_baseline_db_t *baseline_db;
+    demo_baseline_worker_t *baseline_worker;
+    uint32_t dpdk_mem_mb;
+    uint64_t runtime_init_ns;
     const corpus_t *corpus;
     ms_handler_t *hash_handler;
     const ms_database_t *db;
@@ -650,6 +656,36 @@ static int scan_one(scan_context_t *ctx, bench_mode_t mode,
     uint32_t count = 0;
     int ret;
 
+    if (ctx->baseline_worker != NULL) {
+        if (ctx->algorithm == ALG_HASH) {
+            uint32_t alias = 0;
+            ret = demo_baseline_lookup16(ctx->baseline_worker, payload, &alias);
+            if (!scan_result_ok(ret)) {
+                return -1;
+            }
+            ctx->output_ids[0] = alias;
+            *id_count_out = ret == MS_SUCCESS ? 1u : 0u;
+            return 0;
+        }
+        if (mode == MODE_BLOCK) {
+            ret = demo_baseline_scan_block(ctx->baseline_worker, payload,
+                                           payload_size, ctx->output_ids,
+                                           &count, OUTPUT_CAPACITY);
+        } else {
+            ret = demo_baseline_reset_stream(ctx->baseline_worker);
+            if (ret == MS_SUCCESS) {
+                ret = demo_baseline_scan_stream(ctx->baseline_worker, payload,
+                                                payload_size, ctx->output_ids,
+                                                &count, OUTPUT_CAPACITY);
+            }
+        }
+        if (!scan_result_ok(ret)) {
+            return -1;
+        }
+        *id_count_out = count;
+        return 0;
+    }
+
     if (ctx->algorithm == ALG_HASH) {
         ms_rule_t rule = {0, sizeof(tuple_t), (uint8_t *)payload};
         ret = ms_find_rule(ctx->hash_handler, &rule);
@@ -1018,8 +1054,14 @@ static int init_worker_context(scan_context_t *context,
     *context = *shared;
     context->scratch = NULL;
     context->stream = NULL;
+    context->baseline_worker = NULL;
     (void)memset(context->output_ids, 0, sizeof(context->output_ids));
 
+    if (context->baseline_db != NULL) {
+        return demo_baseline_worker_create(context->baseline_db,
+                                           &context->baseline_worker) ==
+                       MS_SUCCESS ? 0 : -1;
+    }
     if (context->algorithm == ALG_HASH) {
         return 0;
     }
@@ -1039,6 +1081,8 @@ static void destroy_worker_context(scan_context_t *context)
 {
     uint32_t output_count = 0;
 
+    demo_baseline_worker_free(context->baseline_worker);
+    context->baseline_worker = NULL;
     if (context->stream != NULL) {
         (void)ms_reset_stream(context->stream);
         (void)ms_close_stream(context->stream, context->scratch,
@@ -1255,7 +1299,8 @@ static const char *RAW_RESULT_HEADER =
     "combination_rule_count,query_count,payload_size,configured_hit_rate,"
     "observed_hit_rate,expected_hits,actual_matches,expected_ids,reported_ids,"
     "expected_candidates,total_bytes,elapsed_ns,query_ops,throughput_gib_s,"
-    "compile_ns,rss_compile_growth_kb,warmups,timing_scope,workers,cpu_list";
+    "compile_ns,rss_compile_growth_kb,warmups,timing_scope,workers,cpu_list,"
+    "engine,engine_version,engine_config,dpdk_mem_mb,runtime_init_ns";
 
 static int append_result(const char *csv_path, const char *machine,
                          algorithm_t algorithm, bench_mode_t mode,
@@ -1264,9 +1309,10 @@ static int append_result(const char *csv_path, const char *machine,
                          const corpus_t *corpus, const scan_stats_t *stats,
                          uint64_t elapsed_ns, uint64_t compile_ns,
                          uint64_t rss_growth_kb, uint32_t warmups,
-                         uint32_t worker_count, const char *cpu_list)
+                         uint32_t worker_count, const char *cpu_list,
+                         const scan_context_t *shared)
 {
-    FILE *fp = fopen(csv_path, "a");
+    FILE *fp = fopen(csv_path, "a+");
     double seconds = (double)elapsed_ns / 1e9;
     double query_ops = (double)stats->queries / seconds;
     double gib_s = ((double)stats->bytes / 1073741824.0) / seconds;
@@ -1285,21 +1331,48 @@ static int append_result(const char *csv_path, const char *machine,
     if (fp == NULL) {
         return -1;
     }
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        (void)fclose(fp);
+        return -1;
+    }
     if (ftell(fp) == 0L) {
         fprintf(fp, "%s\n", RAW_RESULT_HEADER);
+    } else {
+        char header[1024];
+        rewind(fp);
+        if (fgets(header, sizeof(header), fp) == NULL) {
+            (void)fclose(fp);
+            return -1;
+        }
+        header[strcspn(header, "\r\n")] = '\0';
+        if (strcmp(header, RAW_RESULT_HEADER) != 0) {
+            fprintf(stderr, "CSV schema mismatch; use a new result file: %s\n",
+                    csv_path);
+            (void)fclose(fp);
+            return -1;
+        }
+        if (fseek(fp, 0, SEEK_END) != 0) {
+            (void)fclose(fp);
+            return -1;
+        }
     }
     fprintf(fp,
             "%s,%s,%s,%u,%u,%u,%u,%" PRIu64 ",%u,%.8f,%.8f,%" PRIu64 ",%" PRIu64
             ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64
             ",%" PRIu64 ",%.2f,%.8f,%" PRIu64 ",%" PRIu64
-            ",%u,%s,%u,\"%s\"\n",
+            ",%u,%s,%u,\"%s\",%s,%s,%s,%u,%" PRIu64 "\n",
             machine, algorithm_name(algorithm), mode_name(mode), trial,
             rule_count, atomic_count, combo_count, stats->queries,
             corpus->header.payload_size, hit_rate, observed_hit_rate, expected_hits,
             stats->matches, stats->expected_ids, stats->reported_ids,
             stats->expected_candidates, stats->bytes, elapsed_ns, query_ops,
             gib_s, compile_ns, rss_growth_kb, warmups, timing_scope,
-            worker_count, cpu_list);
+            worker_count, cpu_list, shared->engine,
+            shared->baseline_db != NULL ?
+                demo_baseline_engine_version(shared->baseline_db) : "project",
+            shared->baseline_db != NULL ?
+                demo_baseline_engine_config(shared->baseline_db) : "default",
+            shared->dpdk_mem_mb, shared->runtime_init_ns);
     return fclose(fp) == 0 ? 0 : -1;
 }
 
@@ -1316,11 +1389,11 @@ static int timed_mode(worker_pool_t *pool, const scan_context_t *shared,
     if (run_worker_pool(pool, mode, 0, &stats, &elapsed) != 0) {
         return -1;
     }
-    printf("machine=%s algorithm=%s mode=%s trial=%u workers=%u query_ops=%.2f "
+    printf("machine=%s engine=%s algorithm=%s mode=%s trial=%u workers=%u query_ops=%.2f "
            "throughput_gib_s=%.8f configured_hit_rate=%.8f "
            "observed_hit_rate=%.8f rss_compile_growth_kb=%" PRIu64 " "
            "matches=%" PRIu64 " ids=%" PRIu64 "\n",
-           machine, algorithm_name(shared->algorithm), mode_name(mode), trial,
+           machine, shared->engine, algorithm_name(shared->algorithm), mode_name(mode), trial,
            pool->count,
            (double)stats.queries / ((double)elapsed / 1e9),
            ((double)stats.bytes / 1073741824.0) / ((double)elapsed / 1e9),
@@ -1333,7 +1406,7 @@ static int timed_mode(worker_pool_t *pool, const scan_context_t *shared,
     return append_result(csv_path, machine, shared->algorithm, mode, trial,
                          rule_count, set, shared->corpus, &stats, elapsed,
                          compile_ns, rss_growth_kb, warmups, pool->count,
-                         cpu_list);
+                         cpu_list, shared);
 }
 
 static int append_delete_result(const char *csv_path, const char *machine,
@@ -1416,6 +1489,37 @@ static int parse_mode(const char *text, bench_mode_t *mode)
     return 0;
 }
 
+static int parse_uint32_option(const char *text, uint32_t *value)
+{
+    char *end = NULL;
+    unsigned long parsed;
+
+    if (text == NULL || text[0] == '\0' || text[0] == '-') {
+        return -1;
+    }
+    errno = 0;
+    parsed = strtoul(text, &end, 10);
+    if (errno != 0 || *end != '\0' || parsed > UINT32_MAX) {
+        return -1;
+    }
+    *value = (uint32_t)parsed;
+    return 0;
+}
+
+static int parse_boolean_option(const char *text, int *value)
+{
+    if (strcmp(text, "true") == 0 || strcmp(text, "on") == 0 ||
+        strcmp(text, "1") == 0) {
+        *value = 1;
+    } else if (strcmp(text, "false") == 0 || strcmp(text, "off") == 0 ||
+               strcmp(text, "0") == 0) {
+        *value = 0;
+    } else {
+        return -1;
+    }
+    return 0;
+}
+
 static void usage(const char *program)
 {
     fprintf(stderr,
@@ -1424,7 +1528,13 @@ static void usage(const char *program)
             "-M lookup|block|stream-full|both "
             "-n rules -t rules_file -s corpus -p csv -T machine "
             "[-R trials] [-w warmups] [-c cpu-list] "
-            "[-d delete_csv -I delete_trial]\n",
+            "[-d delete_csv -I delete_trial]\n"
+            "  --engine megascan|dpdk_hash|daachorse (default: megascan)\n"
+            "  --dpdk-mem-mb N (default: 1024; EAL reservation, not table usage)\n"
+            "  --dpdk-hash-function default|crc|jhash\n"
+            "  --daac-prefilter true|false (default: true; block search only)\n"
+            "  --list-engines\n"
+            "DPDK supports hash/lookup; Daachorse supports ac/ac_on_combo.\n",
             program);
 }
 
@@ -1451,6 +1561,8 @@ int main(int argc, char **argv)
     ms_handler_t hash_handler = {0};
     int hash_inited = 0;
     ms_database_t *db = NULL;
+    demo_baseline_db_t *baseline_db = NULL;
+    demo_baseline_config_t baseline_config;
     scan_context_t shared_context = {0};
     worker_pool_t pool = {0};
     dynamic_delete_plan_t delete_plan = {0};
@@ -1464,20 +1576,53 @@ int main(int argc, char **argv)
     uint64_t compile_ns;
     uint64_t rss_growth;
     uint64_t delete_ns = 0;
+    uint64_t runtime_init_ns = 0;
     uint32_t i;
     int argi;
     int result = EXIT_FAILURE;
 
+    demo_baseline_config_init(&baseline_config);
+    baseline_config.engine = "megascan";
     for (argi = 1; argi < argc; argi += 2) {
         const char *option = argv[argi];
         const char *value;
 
-        if (argi + 1 >= argc || option[0] != '-' || option[2] != '\0') {
+        if (strcmp(option, "-h") == 0 || strcmp(option, "--help") == 0) {
+            usage(argv[0]);
+            return EXIT_SUCCESS;
+        }
+        if (strcmp(option, "--list-engines") == 0) {
+            printf("megascan: available\ndpdk_hash: %s\ndaachorse: %s\n",
+                   demo_baseline_available("dpdk_hash") ? "available" : "not built",
+                   demo_baseline_available("daachorse") ? "available" : "not built");
+            return argc == 2 ? EXIT_SUCCESS : EXIT_FAILURE;
+        }
+        if (argi + 1 >= argc || option[0] != '-') {
             usage(argv[0]);
             return EXIT_FAILURE;
         }
         value = argv[argi + 1];
-        if (strcmp(option, "-a") == 0) {
+        if (strcmp(option, "--engine") == 0) {
+            baseline_config.engine = value;
+        } else if (strcmp(option, "--dpdk-mem-mb") == 0) {
+            if (parse_uint32_option(value, &baseline_config.dpdk_mem_mb) != 0 ||
+                baseline_config.dpdk_mem_mb == 0) {
+                fprintf(stderr, "invalid --dpdk-mem-mb: %s\n", value);
+                return EXIT_FAILURE;
+            }
+        } else if (strcmp(option, "--dpdk-hash-function") == 0) {
+            if (strcmp(value, "default") != 0 && strcmp(value, "crc") != 0 &&
+                strcmp(value, "jhash") != 0) {
+                fprintf(stderr, "invalid --dpdk-hash-function: %s\n", value);
+                return EXIT_FAILURE;
+            }
+            baseline_config.dpdk_hash_function = value;
+        } else if (strcmp(option, "--daac-prefilter") == 0) {
+            if (parse_boolean_option(value, &baseline_config.daac_prefilter) != 0) {
+                fprintf(stderr, "invalid --daac-prefilter: %s\n", value);
+                return EXIT_FAILURE;
+            }
+        } else if (strcmp(option, "-a") == 0) {
             algorithm_text = value;
         } else if (strcmp(option, "-M") == 0) {
             mode_text = value;
@@ -1518,6 +1663,28 @@ int main(int argc, char **argv)
         usage(argv[0]);
         goto end;
     }
+    if (strcmp(baseline_config.engine, "megascan") != 0) {
+        baseline_config.ac_atomic_only = algorithm == ALG_AC_ON_COMBO;
+        if (strcmp(baseline_config.engine, "dpdk_hash") != 0 &&
+            strcmp(baseline_config.engine, "daachorse") != 0) {
+            fprintf(stderr, "unknown engine: %s\n", baseline_config.engine);
+            goto end;
+        }
+        if ((strcmp(baseline_config.engine, "dpdk_hash") == 0 &&
+             algorithm != ALG_HASH) ||
+            (strcmp(baseline_config.engine, "daachorse") == 0 &&
+             algorithm != ALG_AC && algorithm != ALG_AC_ON_COMBO)) {
+            fprintf(stderr, "engine %s does not support algorithm %s\n",
+                    baseline_config.engine, algorithm_name(algorithm));
+            goto end;
+        }
+        if (!demo_baseline_available(baseline_config.engine)) {
+            fprintf(stderr, "engine %s is not built; enable the corresponding "
+                    "MS_ENABLE_DPDK_BASELINE or MS_ENABLE_DAACHORSE_BASELINE "
+                    "CMake option\n", baseline_config.engine);
+            goto end;
+        }
+    }
     if (cpu_list != NULL) {
         if (parse_cpu_list(cpu_list, &cpu_cores, &worker_count) != 0) {
             fprintf(stderr, "invalid cpu list: %s\n", cpu_list);
@@ -1551,11 +1718,33 @@ int main(int argc, char **argv)
     fprintf(stderr, "[phase] preload corpus done queries=%u payload=%u\n",
             corpus.header.query_count, corpus.header.payload_size);
 
+    if (strcmp(baseline_config.engine, "megascan") != 0) {
+        uint64_t runtime_start = now_ns();
+        if (demo_baseline_runtime_init(&baseline_config) != MS_SUCCESS) {
+            fprintf(stderr, "engine runtime initialization failed: %s\n",
+                    demo_baseline_last_error());
+            goto end;
+        }
+        runtime_init_ns = now_ns() - runtime_start;
+    }
     before_rss = read_rss_kb();
     compile_start = now_ns();
     fprintf(stderr, "[phase] compile start algorithm=%s rules=%u\n",
             algorithm_name(algorithm), rule_count);
-    if (algorithm == ALG_HASH) {
+    if (strcmp(baseline_config.engine, "megascan") != 0) {
+        int build_ret = algorithm == ALG_HASH ?
+            demo_baseline_build_hash16(&baseline_db, hash_rules, NULL,
+                                       rule_count, &baseline_config) :
+            demo_baseline_build_ac(&baseline_db,
+                                   (const char *const *)expressions.expressions,
+                                   expressions.flags, expressions.ids,
+                                   expressions.count, &baseline_config);
+        if (build_ret != MS_SUCCESS) {
+            fprintf(stderr, "engine database build failed: %s\n",
+                    demo_baseline_last_error());
+            goto end;
+        }
+    } else if (algorithm == ALG_HASH) {
         if (ms_handler_init(&hash_handler, MS_MATCHER_TYPE_HASH, 0, 0) !=
             MS_SUCCESS) {
             goto end;
@@ -1582,6 +1771,12 @@ int main(int argc, char **argv)
             compile_ns, rss_growth);
 
     shared_context.algorithm = algorithm;
+    shared_context.engine = baseline_config.engine;
+    shared_context.baseline_db = baseline_db;
+    shared_context.dpdk_mem_mb =
+        strcmp(baseline_config.engine, "dpdk_hash") == 0 ?
+            baseline_config.dpdk_mem_mb : 0u;
+    shared_context.runtime_init_ns = runtime_init_ns;
     shared_context.corpus = &corpus;
     shared_context.hash_handler = &hash_handler;
     shared_context.db = db;
@@ -1745,6 +1940,7 @@ end:
     if (hash_inited) {
         (void)ms_handler_destroy(&hash_handler);
     }
+    demo_baseline_free(baseline_db);
     free(hash_rules);
     free(cpu_cores);
     free_expression_set(&expressions);

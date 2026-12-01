@@ -44,12 +44,23 @@ static std::vector<Row> read_csv(const std::string &path)
     std::vector<Row> rows;
     std::string line;
     if (!std::getline(input, line)) return rows;
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.compare(0, 3, "\xef\xbb\xbf") == 0) line.erase(0, 3);
     std::vector<std::string> header = parse_csv_line(line);
     while (std::getline(input, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
         std::vector<std::string> values = parse_csv_line(line);
         if (values.size() != header.size()) continue;
         Row row;
         for (size_t i = 0; i < header.size(); i++) row[header[i]] = values[i];
+        // Files produced before engine adapters are Megascan results.
+        const std::vector<std::pair<std::string, std::string>> defaults = {
+            {"engine", "megascan"}, {"engine_version", "unknown"},
+            {"engine_config", "default"}, {"dpdk_mem_mb", "0"},
+            {"runtime_init_ns", "0"}, {"workers", "1"}, {"cpu_list", "inherited"}};
+        for (const auto &value : defaults) {
+            if (!row.count(value.first) || row[value.first].empty()) row[value.first] = value.second;
+        }
         rows.push_back(row);
     }
     return rows;
@@ -138,7 +149,8 @@ static std::vector<Row> pair_algorithms(const std::vector<Row> &summary,
                                         const std::string &right_prefix)
 {
     const std::vector<std::string> key_fields = {"machine", "mode", "rule_count",
-        "query_count", "payload_size", "configured_hit_rate"};
+        "query_count", "payload_size", "configured_hit_rate", "engine",
+        "engine_version", "engine_config", "dpdk_mem_mb", "workers", "cpu_list"};
     std::map<std::string, std::map<std::string, Row>> groups;
     for (const Row &row : summary) {
         if (row.at("algorithm") == left_name || row.at("algorithm") == right_name)
@@ -177,6 +189,74 @@ static std::vector<Row> pair_algorithms(const std::vector<Row> &summary,
     return output;
 }
 
+static int write_engine_comparison(const std::vector<Row> &rows,
+                                   const std::string &output, bool require_pairs)
+{
+    const std::vector<std::string> keys = {"machine", "algorithm", "mode", "rule_count",
+        "atomic_rule_count", "combination_rule_count", "query_count", "payload_size",
+        "configured_hit_rate", "workers", "cpu_list"};
+    std::vector<std::string> fields = keys;
+    fields.insert(fields.end(), {"engine", "engine_version", "engine_config", "dpdk_mem_mb",
+        "baseline_engine_version", "baseline_engine_config", "engine_query_ops_p50",
+        "megascan_query_ops_p50", "engine_over_megascan_query_ops",
+        "engine_throughput_gib_s_p50", "megascan_throughput_gib_s_p50",
+        "engine_over_megascan_gib_s", "engine_compile_ns_p50", "megascan_compile_ns_p50",
+        "engine_over_megascan_compile_ns", "engine_correctness", "megascan_correctness",
+        "status"});
+    std::map<std::string, std::vector<Row>> baselines;
+    for (const Row &row : rows) {
+        if (row.at("engine") == "megascan") baselines[key_of(row, keys)].push_back(row);
+    }
+    std::vector<Row> comparisons;
+    bool failed = false;
+    for (const Row &candidate : rows) {
+        if (candidate.at("engine") == "megascan") continue;
+        auto found = baselines.find(key_of(candidate, keys));
+        if (found == baselines.end() || found->second.size() != 1) {
+            if (require_pairs) {
+                std::cerr << "外部引擎缺少唯一的同口径 Megascan 基线："
+                          << candidate.at("engine") << ' ' << candidate.at("algorithm")
+                          << ' ' << candidate.at("mode") << '\n';
+                failed = true;
+            }
+            continue;
+        }
+        const Row &baseline = found->second.front();
+        Row row;
+        for (const std::string &key : keys) row[key] = candidate.at(key);
+        for (const char *key : {"engine", "engine_version", "engine_config", "dpdk_mem_mb"})
+            row[key] = candidate.at(key);
+        row["baseline_engine_version"] = baseline.at("engine_version");
+        row["baseline_engine_config"] = baseline.at("engine_config");
+        for (const std::string metric : {"query_ops", "throughput_gib_s", "compile_ns"}) {
+            const std::string name = metric + "_p50";
+            row["engine_" + name] = candidate.at(name);
+            row["megascan_" + name] = baseline.at(name);
+            const std::string suffix = metric == "throughput_gib_s" ? "gib_s" : metric;
+            row["engine_over_megascan_" + suffix] =
+                number(baseline, name) == 0.0 ? "" :
+                fixed(number(candidate, name) / number(baseline, name), 6);
+        }
+        row["engine_correctness"] = candidate.at("correctness");
+        row["megascan_correctness"] = baseline.at("correctness");
+        const bool correct = candidate.at("correctness") == "PASS" &&
+                             baseline.at("correctness") == "PASS" &&
+                             std::fabs(number(candidate, "ids_per_query") -
+                                       number(baseline, "ids_per_query")) <= 1e-8 &&
+                             std::fabs(number(candidate, "observed_hit_rate") -
+                                       number(baseline, "observed_hit_rate")) <= 1e-8;
+        row["status"] = correct ? "PASS" : "FAIL";
+        failed |= !correct;
+        comparisons.push_back(row);
+    }
+    if (write_csv(output, fields, comparisons) != 0) return 1;
+    if (require_pairs && comparisons.empty()) {
+        std::cerr << "没有可比较的外部引擎与 Megascan 数据。\n";
+        return 1;
+    }
+    return failed ? 2 : 0;
+}
+
 static int summarize_dynamic_delete(const std::string &out_dir, bool &failed)
 {
     std::vector<Row> raw = read_csv(out_dir + "/raw_delete_trials.csv");
@@ -184,7 +264,7 @@ static int summarize_dynamic_delete(const std::string &out_dir, bool &failed)
         "machine", "algorithm", "rule_count", "atomic_rule_count",
         "combination_rule_count", "target_kind", "locator",
         "removed_alias", "removed_key_len", "removed_key", "affected_id",
-        "workers", "cpu_list"};
+        "workers", "cpu_list", "engine", "engine_version", "engine_config"};
     const std::vector<std::string> check_fields = {
         "failed_batch_rejected", "failed_batch_unchanged", "delete_success",
         "repeat_delete_rejected", "scratch_refresh", "stream_stale",
@@ -194,7 +274,7 @@ static int summarize_dynamic_delete(const std::string &out_dir, bool &failed)
         "machine", "algorithm", "rule_count", "atomic_rule_count",
         "combination_rule_count", "target_kind", "locator",
         "removed_alias", "removed_key_len", "removed_key", "affected_id",
-        "workers", "cpu_list", "trials",
+        "workers", "cpu_list", "engine", "engine_version", "engine_config", "trials",
         "delete_ns_min", "delete_ns_p50", "delete_ns_p95", "delete_ns_max",
         "rules_per_second_p50",
         "failed_batch_rejected", "failed_batch_unchanged", "delete_success",
@@ -263,13 +343,15 @@ int demo_920hg_summarize(const std::string &out_dir, double max_difference)
     }
     const std::vector<std::string> group_fields = {"machine", "algorithm", "mode",
         "rule_count", "atomic_rule_count", "combination_rule_count", "query_count",
-        "payload_size", "configured_hit_rate"};
+        "payload_size", "configured_hit_rate", "engine", "engine_version",
+        "engine_config", "dpdk_mem_mb", "workers", "cpu_list"};
     const std::vector<std::string> summary_fields = {"machine", "algorithm", "mode",
         "rule_count", "atomic_rule_count", "combination_rule_count", "query_count",
-        "payload_size", "configured_hit_rate", "workers", "cpu_list", "trials",
+        "payload_size", "configured_hit_rate", "engine", "engine_version", "engine_config",
+        "dpdk_mem_mb", "workers", "cpu_list", "trials",
         "query_ops_p50", "throughput_gib_s_p50", "elapsed_ns_p50", "compile_ns_p50",
         "rss_compile_growth_kb_p50", "observed_hit_rate", "ids_per_query",
-        "configured_candidates_per_query", "correctness"};
+        "configured_candidates_per_query", "runtime_init_ns_p50", "correctness"};
     std::map<std::string, std::vector<Row>> groups;
     for (const Row &row : raw) groups[key_of(row, group_fields)].push_back(row);
     std::vector<Row> summary;
@@ -282,13 +364,14 @@ int demo_920hg_summarize(const std::string &out_dir, double max_difference)
         row["cpu_list"] = first.at("cpu_list");
         row["trials"] = std::to_string(item.second.size());
         bool correct = true;
-        std::vector<double> ops, gib, elapsed, compile, rss;
+        std::vector<double> ops, gib, elapsed, compile, rss, runtime;
         for (const Row &trial : item.second) {
             ops.push_back(number(trial, "query_ops"));
             gib.push_back(number(trial, "throughput_gib_s"));
             elapsed.push_back(number(trial, "elapsed_ns"));
             compile.push_back(number(trial, "compile_ns"));
             rss.push_back(number(trial, "rss_compile_growth_kb"));
+            runtime.push_back(number(trial, "runtime_init_ns"));
             correct &= trial.at("actual_matches") == trial.at("expected_hits") &&
                        trial.at("reported_ids") == trial.at("expected_ids");
         }
@@ -298,6 +381,7 @@ int demo_920hg_summarize(const std::string &out_dir, double max_difference)
         row["elapsed_ns_p50"] = fixed(median(elapsed), 0);
         row["compile_ns_p50"] = fixed(median(compile), 0);
         row["rss_compile_growth_kb_p50"] = fixed(median(rss), 0);
+        row["runtime_init_ns_p50"] = fixed(median(runtime), 0);
         row["observed_hit_rate"] = fixed(number(first, "actual_matches") / queries, 8);
         row["ids_per_query"] = fixed(number(first, "reported_ids") / queries, 8);
         row["configured_candidates_per_query"] = fixed(number(first, "expected_candidates") / queries, 8);
@@ -312,13 +396,17 @@ int demo_920hg_summarize(const std::string &out_dir, double max_difference)
 
     const std::vector<std::string> mode_key = {"machine", "algorithm", "rule_count",
         "atomic_rule_count", "combination_rule_count", "query_count", "payload_size",
-        "configured_hit_rate"};
+        "configured_hit_rate", "engine", "engine_version", "engine_config",
+        "dpdk_mem_mb", "workers", "cpu_list"};
     std::map<std::string, std::map<std::string, Row>> modes;
     for (const Row &row : summary) if (row.at("mode") == "block" || row.at("mode") == "stream-full")
         modes[key_of(row, mode_key)][row.at("mode")] = row;
     std::vector<Row> mode_rows, gate_rows;
     for (const auto &item : modes) {
-        if (!item.second.count("block") || !item.second.count("stream-full")) { failed = true; continue; }
+        if (!item.second.count("block") || !item.second.count("stream-full")) {
+            if (item.second.begin()->second.at("engine") == "megascan") failed = true;
+            continue;
+        }
         const Row &block = item.second.at("block"), &stream = item.second.at("stream-full");
         Row row;
         for (const std::string &field : mode_key) row[field] = block.at(field);
@@ -333,8 +421,14 @@ int demo_920hg_summarize(const std::string &out_dir, double max_difference)
         row["stream_over_block_gib_s"] = fixed(sgib / bgib, 6);
         row["absolute_difference"] = fixed(difference, 6);
         row["limit"] = fixed(max_difference, 6);
-        row["status"] = difference <= max_difference ? "PASS" : "FAIL";
-        failed |= row["status"] == "FAIL";
+        // The 10% block/stream performance contract belongs to Megascan.
+        // External engines can use different block and stream algorithms (for
+        // example Daachorse's block prefilter versus its streaming stepper).
+        // Keep their ratios, while correctness remains checked per mode above.
+        const bool gate_applies = block.at("engine") == "megascan";
+        row["status"] = !gate_applies ? "NOT_APPLICABLE" :
+                        difference <= max_difference ? "PASS" : "FAIL";
+        failed |= gate_applies && row["status"] == "FAIL";
         mode_rows.push_back(row);
         Row gate = row;
         gate.erase("atomic_rule_count"); gate.erase("combination_rule_count");
@@ -343,18 +437,21 @@ int demo_920hg_summarize(const std::string &out_dir, double max_difference)
     }
     const std::vector<std::string> mode_fields = {"machine", "algorithm", "rule_count",
         "atomic_rule_count", "combination_rule_count", "query_count", "payload_size",
-        "configured_hit_rate", "block_query_ops_p50", "stream_query_ops_p50",
+        "configured_hit_rate", "engine", "engine_version", "engine_config",
+        "dpdk_mem_mb", "workers", "cpu_list", "block_query_ops_p50", "stream_query_ops_p50",
         "stream_over_block_query_ops", "block_throughput_gib_s_p50",
         "stream_throughput_gib_s_p50", "stream_over_block_gib_s",
         "absolute_difference", "limit", "status"};
     write_csv(out_dir + "/block_vs_stream.csv", mode_fields, mode_rows);
     const std::vector<std::string> gate_fields = {"machine", "algorithm", "rule_count",
-        "query_count", "payload_size", "configured_hit_rate", "block_query_ops_p50",
+        "query_count", "payload_size", "configured_hit_rate", "engine", "engine_version",
+        "engine_config", "dpdk_mem_mb", "workers", "cpu_list", "block_query_ops_p50",
         "stream_query_ops_p50", "stream_over_block", "absolute_difference", "limit", "status"};
     write_csv(out_dir + "/block_stream_gate.csv", gate_fields, gate_rows);
 
     const std::vector<std::string> pair_base = {"machine", "mode", "rule_count",
-        "query_count", "payload_size", "configured_hit_rate"};
+        "query_count", "payload_size", "configured_hit_rate", "engine", "engine_version",
+        "engine_config", "dpdk_mem_mb", "workers", "cpu_list"};
     auto pair_fields = [&](const std::string &left, const std::string &right) {
         std::vector<std::string> fields = pair_base;
         for (const std::string suffix : {"query_ops_p50", "throughput_gib_s_p50", "compile_ns_p50"}) {
@@ -369,7 +466,8 @@ int demo_920hg_summarize(const std::string &out_dir, double max_difference)
     };
     std::vector<Row> ac_compare = pair_algorithms(summary, "accombo", "ac", {}, "accombo", "ac");
     const std::vector<std::string> ac_compare_fields = {"machine", "mode", "rule_count",
-        "query_count", "payload_size", "configured_hit_rate", "ac_query_ops_p50",
+        "query_count", "payload_size", "configured_hit_rate", "engine", "engine_version",
+        "engine_config", "dpdk_mem_mb", "workers", "cpu_list", "ac_query_ops_p50",
         "accombo_query_ops_p50", "accombo_over_ac_query_ops",
         "ac_throughput_gib_s_p50", "accombo_throughput_gib_s_p50",
         "accombo_over_ac_gib_s", "ac_compile_ns_p50", "accombo_compile_ns_p50",
@@ -381,9 +479,27 @@ int demo_920hg_summarize(const std::string &out_dir, double max_difference)
         "accombo_candidates_per_query", "ac_on_combo_candidates_per_query"});
     write_csv(out_dir + "/accombo_vs_ac_on_combo.csv", combo_fields, combo);
     write_csv(out_dir + "/accombo_vs_ac_same_data.csv", combo_fields, combo);
+    const int engine_comparison = write_engine_comparison(
+        summary, out_dir + "/engine_vs_megascan.csv", false);
+    if (engine_comparison == 1) return 1;
+    failed |= engine_comparison == 2;
 
     std::cout << "结果整理完成：行数=" << raw.size() << " 分组=" << summary.size() << '\n';
     return failed ? 2 : 0;
+}
+
+int demo_920hg_compare_engines(const std::string &baseline_path,
+                               const std::string &engine_path,
+                               const std::string &output)
+{
+    std::vector<Row> baselines = read_csv(baseline_path);
+    std::vector<Row> candidates = read_csv(engine_path);
+    if (baselines.empty() || candidates.empty()) {
+        std::cerr << "基线或外部引擎 summary.csv 没有数据。\n";
+        return 1;
+    }
+    baselines.insert(baselines.end(), candidates.begin(), candidates.end());
+    return write_engine_comparison(baselines, output, true);
 }
 
 int demo_920hg_compare(const std::string &left_path, const std::string &right_path,
@@ -392,14 +508,16 @@ int demo_920hg_compare(const std::string &left_path, const std::string &right_pa
 {
     const std::vector<std::string> keys = {"algorithm", "mode", "rule_count",
         "atomic_rule_count", "combination_rule_count", "query_count", "payload_size",
-        "configured_hit_rate"};
+        "configured_hit_rate", "engine", "engine_version", "engine_config",
+        "dpdk_mem_mb", "workers", "cpu_list"};
     std::vector<Row> left_rows = read_csv(left_path), right_rows = read_csv(right_path);
     std::map<std::string, Row> left, right;
     for (const Row &row : left_rows) left[key_of(row, keys)] = row;
     for (const Row &row : right_rows) right[key_of(row, keys)] = row;
     const std::vector<std::string> fields = {"algorithm", "mode", "rule_count",
         "atomic_rule_count", "combination_rule_count", "query_count", "payload_size",
-        "configured_hit_rate", "correctness_920", "correctness_hg", "query_ops_920",
+        "configured_hit_rate", "engine", "engine_version", "engine_config",
+        "dpdk_mem_mb", "workers", "cpu_list", "correctness_920", "correctness_hg", "query_ops_920",
         "query_ops_hg", "query_ops_920_over_hg", "gib_s_920", "gib_s_hg",
         "gib_s_920_over_hg", "compile_ms_920", "compile_ms_hg",
         "compile_speed_920_over_hg", "min_920_over_hg", "status"};
@@ -416,6 +534,20 @@ int demo_920hg_compare(const std::string &left_path, const std::string &right_pa
         if (!left_env.count(field) || !right_env.count(field) ||
             left_env[field] != right_env[field]) {
             std::cerr << "环境指纹不一致或缺失：" << field << '\n';
+            failed = true;
+        }
+    }
+    // Legacy environments lack these fields. Once either side records them,
+    // require matching adapter versions and runtime configuration.
+    const std::vector<std::string> engine_fingerprints = {"ENGINE", "DAAC_PREFILTER",
+        "DPDK_MEM_MB", "DPDK_HASH_FUNCTION", "DPDK_EXPECTED_VERSION", "BASELINE_DPDK_ENABLED", "BASELINE_DPDK_VERSION",
+        "BASELINE_DPDK_EXPECTED_VERSION",
+        "BASELINE_DAACHORSE_ENABLED", "BASELINE_DAACHORSE_VERSION", "BASELINE_BUILD_TYPE",
+        "baseline_adapter_source_sha256", "daachorse_adapter_source_sha256"};
+    for (const std::string &field : engine_fingerprints) {
+        if ((left_env.count(field) || right_env.count(field)) &&
+            (!left_env.count(field) || !right_env.count(field) || left_env[field] != right_env[field])) {
+            std::cerr << "引擎构建或配置不一致：" << field << '\n';
             failed = true;
         }
     }

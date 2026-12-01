@@ -1,0 +1,19 @@
+[package]
+name = "daachorse_adapter"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.77"
+publish = false
+
+[lib]
+name = "daachorse_adapter"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+daachorse = "=5.1.0"
+
+[profile.release]
+opt-level = 2
+debug = 1
+panic = "unwind"
+

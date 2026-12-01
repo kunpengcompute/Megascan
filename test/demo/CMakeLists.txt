@@ -1,5 +1,113 @@
 set(target megascan_demo)
 
+option(MS_ENABLE_DPDK_BASELINE "Enable the optional DPDK 24.11 hash benchmark engine" OFF)
+option(MS_ENABLE_DAACHORSE_BASELINE "Enable the optional Rust Daachorse benchmark engine" OFF)
+set(MS_DPDK_EXPECTED_VERSION "24.11.0" CACHE STRING
+    "Exact DPDK baseline version; empty permits an explicitly selected 24.11 patch")
+
+find_package(Threads REQUIRED)
+add_library(demo_baseline_engine STATIC baseline_engine.c)
+target_include_directories(demo_baseline_engine PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../ms/include)
+target_compile_features(demo_baseline_engine PRIVATE c_std_11)
+target_compile_options(demo_baseline_engine PRIVATE
+    -O2 -DNDEBUG -Wall -Wextra -fno-profile-arcs -fno-test-coverage)
+target_link_libraries(demo_baseline_engine PUBLIC Threads::Threads)
+target_compile_definitions(demo_baseline_engine PUBLIC
+    MS_DEMO_DPDK_EXPECTED_VERSION="${MS_DPDK_EXPECTED_VERSION}")
+
+set(BASELINE_DPDK_ENABLED 0)
+set(BASELINE_DPDK_VERSION "not_built")
+set(BASELINE_DAACHORSE_ENABLED 0)
+set(BASELINE_DAACHORSE_VERSION "not_built")
+if(MS_ENABLE_DPDK_BASELINE)
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        message(FATAL_ERROR "The DPDK demo baseline requires Linux")
+    endif()
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(DEMO_DPDK REQUIRED IMPORTED_TARGET libdpdk)
+    if(NOT DEMO_DPDK_VERSION MATCHES "^24[.]11([.]|$)")
+        message(FATAL_ERROR "DPDK baseline requires the 24.11 series; found ${DEMO_DPDK_VERSION}")
+    endif()
+    if(NOT MS_DPDK_EXPECTED_VERSION STREQUAL "" AND
+       NOT DEMO_DPDK_VERSION STREQUAL MS_DPDK_EXPECTED_VERSION)
+        message(FATAL_ERROR "Expected DPDK ${MS_DPDK_EXPECTED_VERSION}; found ${DEMO_DPDK_VERSION}. Select a patch explicitly; do not mix baselines.")
+    endif()
+    target_compile_definitions(demo_baseline_engine PRIVATE MS_DEMO_HAVE_DPDK=1)
+    target_link_libraries(demo_baseline_engine PUBLIC PkgConfig::DEMO_DPDK)
+    set(BASELINE_DPDK_ENABLED 1)
+    set(BASELINE_DPDK_VERSION "${DEMO_DPDK_VERSION}")
+endif()
+
+if(MS_ENABLE_DAACHORSE_BASELINE)
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        message(FATAL_ERROR "The Daachorse demo baseline currently requires Linux")
+    endif()
+    find_program(DEMO_CARGO_EXECUTABLE cargo REQUIRED)
+    set(DEMO_DAAC_CRATE ${CMAKE_CURRENT_SOURCE_DIR}/daachorse_adapter)
+    set(DEMO_DAAC_TARGET_DIR ${CMAKE_CURRENT_BINARY_DIR}/daachorse-target)
+    set(DEMO_DAAC_STATIC ${DEMO_DAAC_TARGET_DIR}/release/libdaachorse_adapter.a)
+    add_custom_command(OUTPUT ${DEMO_DAAC_STATIC}
+        COMMAND ${DEMO_CARGO_EXECUTABLE} build --release --locked
+            --manifest-path ${DEMO_DAAC_CRATE}/Cargo.toml
+            --target-dir ${DEMO_DAAC_TARGET_DIR}
+        DEPENDS ${DEMO_DAAC_CRATE}/Cargo.toml ${DEMO_DAAC_CRATE}/Cargo.lock
+            ${DEMO_DAAC_CRATE}/src/lib.rs
+        WORKING_DIRECTORY ${DEMO_DAAC_CRATE}
+        COMMENT "Building the locked Daachorse 5.1.0 C adapter"
+        VERBATIM)
+    add_custom_target(demo_daachorse_build DEPENDS ${DEMO_DAAC_STATIC})
+    add_library(demo_daachorse STATIC IMPORTED GLOBAL)
+    set_target_properties(demo_daachorse PROPERTIES IMPORTED_LOCATION ${DEMO_DAAC_STATIC})
+    add_dependencies(demo_daachorse demo_daachorse_build)
+    add_dependencies(demo_baseline_engine demo_daachorse_build)
+    target_compile_definitions(demo_baseline_engine PRIVATE MS_DEMO_HAVE_DAACHORSE=1)
+    target_link_libraries(demo_baseline_engine PUBLIC demo_daachorse ${CMAKE_DL_LIBS} m)
+    foreach(_native_lib rt util)
+        find_library(DEMO_DAAC_${_native_lib}_LIBRARY ${_native_lib})
+        if(DEMO_DAAC_${_native_lib}_LIBRARY)
+            target_link_libraries(demo_baseline_engine PUBLIC ${DEMO_DAAC_${_native_lib}_LIBRARY})
+        endif()
+    endforeach()
+    set(BASELINE_DAACHORSE_ENABLED 1)
+    set(BASELINE_DAACHORSE_VERSION "5.1.0")
+endif()
+
+file(WRITE ${CMAKE_BINARY_DIR}/benchmark-engines.env
+    "BASELINE_DPDK_ENABLED=${BASELINE_DPDK_ENABLED}\n"
+    "BASELINE_DPDK_VERSION=${BASELINE_DPDK_VERSION}\n"
+    "BASELINE_DPDK_EXPECTED_VERSION=${MS_DPDK_EXPECTED_VERSION}\n"
+    "BASELINE_DAACHORSE_ENABLED=${BASELINE_DAACHORSE_ENABLED}\n"
+    "BASELINE_DAACHORSE_VERSION=${BASELINE_DAACHORSE_VERSION}\n"
+    "BASELINE_BUILD_TYPE=${CMAKE_BUILD_TYPE}\n"
+    "BASELINE_C_OPTIMIZATION=O2_NDEBUG\n"
+    "BASELINE_RUST_PROFILE=release_O2_locked\n")
+
+add_executable(bench_920hg 920hg/bench_920hg.c)
+target_compile_features(bench_920hg PRIVATE c_std_11)
+target_compile_options(bench_920hg PRIVATE -O2 -DNDEBUG -fno-profile-arcs -fno-test-coverage)
+target_link_directories(bench_920hg PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../output/lib
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../output)
+target_link_libraries(bench_920hg PRIVATE ms demo_baseline_engine Threads::Threads)
+set_target_properties(bench_920hg PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+    BUILD_RPATH "$ORIGIN/../../output/lib;$ORIGIN/../lib")
+get_target_property(_bench_link_options bench_920hg LINK_OPTIONS)
+if(_bench_link_options)
+    list(FILTER _bench_link_options EXCLUDE REGEX "^--coverage$")
+    set_target_properties(bench_920hg PROPERTIES LINK_OPTIONS "${_bench_link_options}")
+endif()
+if(MS_ENABLE_PROFILING)
+    target_compile_options(bench_920hg PRIVATE -g3 -fno-omit-frame-pointer)
+    target_compile_options(demo_baseline_engine PRIVATE -g3 -fno-omit-frame-pointer)
+endif()
+
+if(MS_DEMO_BENCHMARK_ONLY)
+    return()
+endif()
+
 link_directories(
     ${CMAKE_CURRENT_SOURCE_DIR}/../../output/lib
     ${CMAKE_CURRENT_SOURCE_DIR}/../../output
@@ -27,7 +135,8 @@ target_include_directories(${target}
 target_link_libraries(${target}
     PRIVATE
     ms
-    pthread
+    demo_baseline_engine
+    Threads::Threads
 )
 
 set_target_properties(${target}

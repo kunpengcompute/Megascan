@@ -49,12 +49,6 @@ int main(int argc, char **argv)
         return 1;
     }
     if (strcmp(argv[1], "benchmark") == 0) {
-        for (i = 2; i < argc; i++) {
-            if (is_help(argv[i])) {
-                printf("%s benchmark <bench_920hg parameters...>\n", prog);
-                return 0;
-            }
-        }
         return demo_run_920hg_benchmark(argc - 1, argv + 1);
     }
     if (strcmp(argv[1], "generate-data") == 0) {

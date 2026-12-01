@@ -34,6 +34,10 @@
 - `920hg/gen_920hg_data.c`：规则和 corpus 的确定性生成核心。
 
 ## 构建
+
+DPDK 24.11 Hash 和 Daachorse Double-array AC 的可选构建、同数据测试和引擎比较，
+见 [BASELINE_ENGINES.md](BASELINE_ENGINES.md)。默认构建不需要这些外部依赖。
+
 在 `Megascan/test` 目录执行：
 ```sh
 cd /path/to/Megascan/test
@@ -643,7 +647,7 @@ $DEMO 920hg full --machine hg \
 - `--keep-build`：保留现有顶层 build。
 - `--no-clean`：不执行 CMake `--clean-first`。
 - `--expected-commit <hash>`：要求当前提交匹配。
-- `--allow-dirty`：允许 tracked 修改，不建议用于正式比较。
+- `env.log` 的 `SOURCE_DIRTY` 记录是否存在源码修改；正式比较前应固定源码和依赖版本。
 - `--skip-hash`、`--skip-ac`、`--skip-accombo`、`--skip-ac-on-combo`：跳过算法。
 两台机器必须使用相同构建、算法、trial 和 warmup 选项。
 
