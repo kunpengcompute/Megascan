@@ -362,7 +362,8 @@ __attribute__((visibility("default"))) int ms_find_rule(ms_handler_t *handler,
 
   switch (handler->type) {
   case MS_MATCHER_TYPE_HASH:
-    ret = ms_rule_find_direct(handler, rule);
+    ret = hash_table_find(handler->ms_matcher, rule->key, rule->key_len,
+                           &rule->alias);
     break;
   case MS_MATCHER_TYPE_AC:
     if (!handler->is_built) {
@@ -456,6 +457,5 @@ ms_set_hash_func(ms_handler_t *handler, hash_calc_func hash_func) {
     return MS_INVALID_PARA;
   }
 
-  hash_table_set_hash_func(handler->ms_matcher, hash_func);
-  return MS_SUCCESS;
+  return hash_table_set_hash_func(handler->ms_matcher, hash_func);
 }

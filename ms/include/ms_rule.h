@@ -13,6 +13,9 @@
  *
  * @handler: Matching engine handle.
  * @hash_func: Hash function pointer.
+ * Set before inserting keys. Populated tables reject changes with
+ * MS_BUILT_ALREADY; frozen tables return MS_READ_ONLY. No table operation
+ * may be active while registering a callback.
  * @return: 0 for success, an error code(negative number) for failure.
  */
 int ms_set_hash_func(ms_handler_t *handler, hash_calc_func hash_func);

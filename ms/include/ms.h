@@ -6,5 +6,6 @@
 
 #include "ms_common.h"
 #include "ms_database.h"
+#include "ms_hash_api.h"
 
 #endif

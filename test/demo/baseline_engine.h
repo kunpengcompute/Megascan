@@ -16,6 +16,7 @@ typedef struct {
     const char *engine;                /* dpdk_hash or daachorse */
     uint32_t dpdk_mem_mb;               /* EAL pool reservation, MiB */
     const char *dpdk_hash_function;     /* default, crc, or jhash */
+    uint32_t hash_batch;               /* 1: scalar; 2..64: bulk lookup */
     int daac_prefilter;                 /* nonzero enables the prefilter */
     int ac_atomic_only;                 /* ac_on_combo: drop combos and clear QUIET */
     int socket_id;                     /* -1: any; no-huge uses process binding */
@@ -40,6 +41,9 @@ int demo_baseline_worker_create(demo_baseline_db_t *db,
                                 demo_baseline_worker_t **out);
 int demo_baseline_lookup16(demo_baseline_worker_t *worker, const void *key,
                            uint32_t *alias);
+int demo_baseline_lookup16_bulk(demo_baseline_worker_t *worker,
+                                const void **keys, uint32_t count,
+                                uint32_t *aliases, uint64_t *hit_mask);
 int demo_baseline_scan_block(demo_baseline_worker_t *worker, const void *data,
                              uint32_t length, uint32_t *ids,
                              uint32_t *id_count, uint32_t capacity);

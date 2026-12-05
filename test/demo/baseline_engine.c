@@ -66,6 +66,7 @@ void demo_baseline_config_init(demo_baseline_config_t *config)
         config->engine = "megascan";
         config->dpdk_mem_mb = 1024u;
         config->dpdk_hash_function = "default";
+        config->hash_batch = 1u;
         config->daac_prefilter = 1;
         config->socket_id = -1;
     }
@@ -285,8 +286,10 @@ int demo_baseline_build_hash16(demo_baseline_db_t **out, const void *keys,
         db->handle = hash;
         (void)snprintf(db->version, sizeof(db->version), "%s", rte_version());
         (void)snprintf(db->configuration, sizeof(db->configuration),
-            "scalar_lookup_data;hash_%s;hw_crc_%d;seed_0;entries_%u;bucket_slots_%u;flags_0;no_huge;pool_mib_%u;process_numa_binding;compile_rss_excludes_eal_pool",
-            chosen, dpdk_hardware_crc(), count, slots, config->dpdk_mem_mb);
+            "%s_lookup_data;hash_%s;hw_crc_%d;seed_0;entries_%u;bucket_slots_%u;flags_0;no_huge;pool_mib_%u;process_numa_binding;compile_rss_excludes_eal_pool;batch_%u",
+            config->hash_batch > 1u ? "bulk" : "scalar",
+            chosen, dpdk_hardware_crc(), count, slots, config->dpdk_mem_mb,
+            config->hash_batch);
         *out = db;
         return MS_SUCCESS;
     }
@@ -420,6 +423,32 @@ int demo_baseline_lookup16(demo_baseline_worker_t *worker, const void *key, uint
             return MS_SUCCESS;
         }
         return ret == -ENOENT ? MS_FIND_FAIL : baseline_fail(MS_INVALID_PARA, "DPDK lookup failed: %s", rte_strerror(-ret));
+    }
+#else
+    return baseline_fail(MS_NOT_SUPPORTED, "dpdk_hash was not built");
+#endif
+}
+
+int demo_baseline_lookup16_bulk(demo_baseline_worker_t *worker,
+                                const void **keys, uint32_t count,
+                                uint32_t *aliases, uint64_t *hit_mask)
+{
+    if (worker == NULL || keys == NULL || aliases == NULL || hit_mask == NULL ||
+        count == 0u || count > 64u || worker->db->kind != BASELINE_DPDK) {
+        return baseline_fail(MS_INVALID_PARA, "Invalid DPDK bulk lookup arguments");
+    }
+#ifdef MS_DEMO_HAVE_DPDK
+    {
+        void *values[64];
+        uint64_t mask = 0u;
+        int ret = rte_hash_lookup_bulk_data(worker->db->handle, keys, count,
+                                             &mask, values);
+        if (ret < 0) return baseline_fail(MS_INVALID_PARA, "DPDK bulk lookup failed");
+        for (uint32_t i = 0; i < count; i++)
+            aliases[i] = (mask & (UINT64_C(1) << i)) ?
+                (uint32_t)(uintptr_t)values[i] : 0u;
+        *hit_mask = mask;
+        return MS_SUCCESS;
     }
 #else
     return baseline_fail(MS_NOT_SUPPORTED, "dpdk_hash was not built");

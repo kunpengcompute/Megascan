@@ -8,6 +8,8 @@ add_library(ms SHARED
     src/expr/ms_expr_scan_block.c
     src/expr/ms_expr_scan_stream.c
     src/ms_hash.c
+    src/ms_hash_compact.c
+    src/ms_hash_api.c
     src/ms_ac.c
     src/ms_acdb.c
     src/ms_stream.c
@@ -54,6 +56,7 @@ add_custom_command(TARGET ms POST_BUILD
             ${CMAKE_CURRENT_SOURCE_DIR}/include/ms_database.h
             ${CMAKE_CURRENT_SOURCE_DIR}/include/ms_handler.h
             ${CMAKE_CURRENT_SOURCE_DIR}/include/ms_hash.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/include/ms_hash_api.h
             ${CMAKE_CURRENT_SOURCE_DIR}/include/ms_ac.h
             ${CMAKE_SOURCE_DIR}/output/include
 )

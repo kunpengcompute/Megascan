@@ -125,6 +125,10 @@ typedef struct {
     uint64_t runtime_init_ns;
     const corpus_t *corpus;
     ms_handler_t *hash_handler;
+    const tuple_t *hash_rules;
+    uint32_t hash_rule_count;
+    uint32_t hash_batch;
+    const char *ms_hash_config;
     const ms_database_t *db;
     ms_scratch_t *scratch;
     ms_stream_t *stream;
@@ -692,6 +696,7 @@ static int scan_one(scan_context_t *ctx, bench_mode_t mode,
         if (!scan_result_ok(ret)) {
             return -1;
         }
+        ctx->output_ids[0] = rule.alias;
         *id_count_out = ret == MS_SUCCESS ? 1u : 0u;
         return 0;
     }
@@ -717,6 +722,54 @@ static int scan_one(scan_context_t *ctx, bench_mode_t mode,
     return 0;
 }
 
+static int valid_hash_alias(const scan_context_t *ctx, const void *key,
+                             uint32_t alias)
+{
+    return alias != 0u && alias <= ctx->hash_rule_count &&
+        memcmp(&ctx->hash_rules[alias - 1u], key, sizeof(tuple_t)) == 0;
+}
+
+static int scan_hash_bulk(scan_context_t *ctx, scan_stats_t *stats, int validate)
+{
+    uint32_t query = ctx->start_query;
+    memset(stats, 0, sizeof(*stats));
+    for (uint32_t done = 0; done < ctx->corpus->header.query_count;) {
+        const void *keys[64];
+        const corpus_record_header_t *records[64];
+        uint32_t aliases[64];
+        uint64_t mask = 0u;
+        uint32_t count = ctx->corpus->header.query_count - done;
+        if (count > ctx->hash_batch) count = ctx->hash_batch;
+        for (uint32_t i = 0; i < count; i++) {
+            keys[i] = record_payload(ctx->corpus, query);
+            records[i] = record_header(ctx->corpus, query);
+            if (++query == ctx->corpus->header.query_count) query = 0;
+        }
+        int ret = ctx->baseline_worker != NULL ?
+            demo_baseline_lookup16_bulk(ctx->baseline_worker, keys, count, aliases, &mask) :
+            ms_hash_lookup16_bulk(ctx->hash_handler, keys, count, aliases, &mask);
+        if (ret != MS_SUCCESS) return -1;
+        for (uint32_t i = 0; i < count; i++) {
+            uint32_t matched = (uint32_t)((mask >> i) & 1u);
+            uint32_t expected = records[i]->expected_ids;
+            if (validate && (matched != expected ||
+                (matched && !valid_hash_alias(ctx, keys[i], aliases[i])))) {
+                fprintf(stderr, "HASH bulk result/alias mismatch offset=%u\n", done + i);
+                return -1;
+            }
+            stats->queries++;
+            stats->bytes += sizeof(tuple_t);
+            stats->matches += matched;
+            stats->expected_matches += expected != 0u;
+            stats->reported_ids += matched;
+            stats->expected_ids += expected;
+            stats->expected_candidates += records[i]->expected_candidates;
+        }
+        done += count;
+    }
+    return 0;
+}
+
 static int scan_corpus(scan_context_t *ctx, bench_mode_t mode,
                        scan_stats_t *stats,
                        int validate)
@@ -724,6 +777,8 @@ static int scan_corpus(scan_context_t *ctx, bench_mode_t mode,
     uint32_t i;
     uint32_t query = ctx->start_query;
 
+    if (ctx->algorithm == ALG_HASH && ctx->hash_batch > 1u)
+        return scan_hash_bulk(ctx, stats, validate);
     (void)memset(stats, 0, sizeof(*stats));
     for (i = 0; i < ctx->corpus->header.query_count; i++) {
         const corpus_record_header_t *record = record_header(ctx->corpus, query);
@@ -744,6 +799,12 @@ static int scan_corpus(scan_context_t *ctx, bench_mode_t mode,
             fprintf(stderr,
                     "result mismatch query=%u mode=%d expected=%u actual=%u\n",
                     query, mode, expected_ids, id_count);
+            return -1;
+        }
+        if (validate && ctx->algorithm == ALG_HASH && id_count != 0u &&
+            !valid_hash_alias(ctx, payload, ctx->output_ids[0])) {
+            fprintf(stderr, "HASH alias mismatch query=%u alias=%u\n",
+                    query, ctx->output_ids[0]);
             return -1;
         }
         if (validate && expected_ids != 0 &&
@@ -1371,7 +1432,8 @@ static int append_result(const char *csv_path, const char *machine,
             shared->baseline_db != NULL ?
                 demo_baseline_engine_version(shared->baseline_db) : "project",
             shared->baseline_db != NULL ?
-                demo_baseline_engine_config(shared->baseline_db) : "default",
+                demo_baseline_engine_config(shared->baseline_db) :
+                (algorithm == ALG_HASH ? shared->ms_hash_config : "default"),
             shared->dpdk_mem_mb, shared->runtime_init_ns);
     return fclose(fp) == 0 ? 0 : -1;
 }
@@ -1532,6 +1594,9 @@ static void usage(const char *program)
             "  --engine megascan|dpdk_hash|daachorse (default: megascan)\n"
             "  --dpdk-mem-mb N (default: 1024; EAL reservation, not table usage)\n"
             "  --dpdk-hash-function default|crc|jhash\n"
+            "  --ms-hash-profile legacy|sized|frozen|compact (default: compact)\n"
+            "  --ms-hash-function djb2|crc|auto (default: auto)\n"
+            "  --hash-batch 1..64 (default: 1; MS bulk requires compact)\n"
             "  --daac-prefilter true|false (default: true; block search only)\n"
             "  --list-engines\n"
             "DPDK supports hash/lookup; Daachorse supports ac/ac_on_combo.\n",
@@ -1555,6 +1620,9 @@ int main(int argc, char **argv)
     uint32_t trials = 5;
     uint32_t warmups = 1;
     uint32_t delete_trial = 0;
+    const char *hash_profile = "compact";
+    ms_hash_function_t hash_function = MS_HASH_AUTO;
+    char hash_config[256] = "default";
     tuple_t *hash_rules = NULL;
     expression_set_t expressions = {0};
     corpus_t corpus = {0};
@@ -1604,6 +1672,24 @@ int main(int argc, char **argv)
         value = argv[argi + 1];
         if (strcmp(option, "--engine") == 0) {
             baseline_config.engine = value;
+        } else if (strcmp(option, "--ms-hash-profile") == 0) {
+            if (strcmp(value,"legacy") != 0 && strcmp(value,"sized") != 0 &&
+                strcmp(value,"frozen") != 0 && strcmp(value,"compact") != 0) {
+                fprintf(stderr,"invalid --ms-hash-profile: %s\n",value);
+                return EXIT_FAILURE;
+            }
+            hash_profile = value;
+        } else if (strcmp(option, "--ms-hash-function") == 0) {
+            if (strcmp(value,"djb2") == 0) hash_function = MS_HASH_DJB2;
+            else if (strcmp(value,"crc") == 0) hash_function = MS_HASH_CRC32C;
+            else if (strcmp(value,"auto") == 0) hash_function = MS_HASH_AUTO;
+            else { fprintf(stderr,"invalid --ms-hash-function: %s\n",value); return EXIT_FAILURE; }
+        } else if (strcmp(option, "--hash-batch") == 0) {
+            if (parse_uint32_option(value,&baseline_config.hash_batch) != 0 ||
+                baseline_config.hash_batch == 0u || baseline_config.hash_batch > 64u) {
+                fprintf(stderr,"invalid --hash-batch: %s\n",value);
+                return EXIT_FAILURE;
+            }
         } else if (strcmp(option, "--dpdk-mem-mb") == 0) {
             if (parse_uint32_option(value, &baseline_config.dpdk_mem_mb) != 0 ||
                 baseline_config.dpdk_mem_mb == 0) {
@@ -1685,6 +1771,13 @@ int main(int argc, char **argv)
             goto end;
         }
     }
+    if (baseline_config.hash_batch > 1u &&
+        (algorithm != ALG_HASH ||
+         (strcmp(baseline_config.engine,"megascan") == 0 &&
+          strcmp(hash_profile,"compact") != 0))) {
+        fprintf(stderr,"HASH bulk requires HASH and the Megascan compact profile or DPDK\n");
+        goto end;
+    }
     if (cpu_list != NULL) {
         if (parse_cpu_list(cpu_list, &cpu_cores, &worker_count) != 0) {
             fprintf(stderr, "invalid cpu list: %s\n", cpu_list);
@@ -1745,14 +1838,36 @@ int main(int argc, char **argv)
             goto end;
         }
     } else if (algorithm == ALG_HASH) {
-        if (ms_handler_init(&hash_handler, MS_MATCHER_TYPE_HASH, 0, 0) !=
-            MS_SUCCESS) {
+        int hash_ret;
+        ms_hash_info_t info;
+        if (strcmp(hash_profile,"compact") == 0) {
+            hash_ret = ms_hash_build_readonly16(&hash_handler,hash_rules,NULL,
+                                                 rule_count,hash_function);
+            hash_inited = hash_ret == MS_SUCCESS;
+        } else {
+            hash_ret = strcmp(hash_profile,"legacy") == 0 ?
+                ms_handler_init(&hash_handler,MS_MATCHER_TYPE_HASH,0,0) :
+                ms_hash_init_sized(&hash_handler,rule_count,hash_function);
+            hash_inited = hash_ret == MS_SUCCESS;
+            if (hash_ret == MS_SUCCESS && strcmp(hash_profile,"legacy") == 0)
+                hash_ret = ms_hash_set_function(&hash_handler,hash_function);
+            if (hash_ret == MS_SUCCESS && add_hash_rules(&hash_handler,hash_rules,rule_count) != 0)
+                hash_ret = MS_INVALID_PARA;
+            if (hash_ret == MS_SUCCESS && strcmp(hash_profile,"frozen") == 0)
+                hash_ret = ms_hash_freeze(&hash_handler);
+        }
+        if (hash_ret != MS_SUCCESS) {
+            fprintf(stderr,"Megascan HASH profile=%s build failed ret=%d\n",hash_profile,hash_ret);
             goto end;
         }
-        hash_inited = 1;
-        if (add_hash_rules(&hash_handler, hash_rules, rule_count) != 0) {
+        if (ms_hash_get_info(&hash_handler,&info) != MS_SUCCESS || info.rule_count != rule_count)
             goto end;
-        }
+        (void)snprintf(hash_config,sizeof(hash_config),
+            "profile_%s;hash_%s;mapping_%s;readonly_%u;capacity_%" PRIu64
+            ";logical_bytes_%" PRIu64 ";batch_%u",
+            hash_profile,info.function == MS_HASH_CRC32C ? "crc32c" : "djb2",
+            info.compact ? "group16" : "quotient",info.read_only,info.capacity,
+            info.table_bytes,baseline_config.hash_batch);
     } else if (algorithm == ALG_AC_ON_COMBO) {
         if (compile_database_atomic_only(&db, &expressions) != 0) {
             goto end;
@@ -1779,6 +1894,10 @@ int main(int argc, char **argv)
     shared_context.runtime_init_ns = runtime_init_ns;
     shared_context.corpus = &corpus;
     shared_context.hash_handler = &hash_handler;
+    shared_context.hash_rules = hash_rules;
+    shared_context.hash_rule_count = rule_count;
+    shared_context.hash_batch = baseline_config.hash_batch;
+    shared_context.ms_hash_config = hash_config;
     shared_context.db = db;
     if (init_worker_pool(&pool, &shared_context, selected_mode, cpu_cores,
                          worker_count) != 0) {

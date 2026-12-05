@@ -104,6 +104,13 @@ if(MS_ENABLE_PROFILING)
     target_compile_options(demo_baseline_engine PRIVATE -g3 -fno-omit-frame-pointer)
 endif()
 
+add_executable(test_hash_optimized 920hg/test_hash_optimized.c)
+target_compile_features(test_hash_optimized PRIVATE c_std_11)
+target_include_directories(test_hash_optimized PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../ms/include)
+target_link_libraries(test_hash_optimized PRIVATE ms Threads::Threads)
+set_target_properties(test_hash_optimized PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
 if(MS_DEMO_BENCHMARK_ONLY)
     return()
 endif()
