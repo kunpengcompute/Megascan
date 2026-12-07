@@ -12,10 +12,8 @@
 #include "ms_common.h"
 #include "ms_expr.h"
 #include "ms_hash.h"
+#include "ms_hash_internal.h"
 #include <pthread.h>
-
-#define HASH_DEFAULT_BUCKET_SIZE 100000
-#define IPV4_TUPLE_SIZE 16
 
 pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 
@@ -33,14 +31,9 @@ ms_handler_init(ms_handler_t *handler, ms_matcher_type type, uint32_t buckets,
 
   switch (type) {
   case MS_MATCHER_TYPE_HASH:
-    buckets = buckets ? buckets : HASH_DEFAULT_BUCKET_SIZE;
-    ret = hash_table_create((ms_hash **)&(handler->ms_matcher), buckets,
-                            IPV4_TUPLE_SIZE);
-    if (ret)
-      return ret;
-    ret = hash_table_build(handler->ms_matcher, secondary_buckets);
+    ret = hash_table_init_backend((ms_hash **)&handler->ms_matcher,buckets,
+                                   secondary_buckets);
     if (ret) {
-      (void)hash_table_destroy(handler->ms_matcher);
       handler->ms_matcher = NULL;
       return ret;
     }

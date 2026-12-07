@@ -1594,7 +1594,7 @@ static void usage(const char *program)
             "  --engine megascan|dpdk_hash|daachorse (default: megascan)\n"
             "  --dpdk-mem-mb N (default: 1024; EAL reservation, not table usage)\n"
             "  --dpdk-hash-function default|crc|jhash\n"
-            "  --ms-hash-profile legacy|sized|frozen|compact (default: compact)\n"
+            "  --ms-hash-profile mutable|legacy|sized|frozen|compact (default: mutable)\n"
             "  --ms-hash-function djb2|crc|auto (default: auto)\n"
             "  --hash-batch 1..64 (default: 1; MS bulk requires compact)\n"
             "  --daac-prefilter true|false (default: true; block search only)\n"
@@ -1620,7 +1620,7 @@ int main(int argc, char **argv)
     uint32_t trials = 5;
     uint32_t warmups = 1;
     uint32_t delete_trial = 0;
-    const char *hash_profile = "compact";
+    const char *hash_profile = "mutable";
     ms_hash_function_t hash_function = MS_HASH_AUTO;
     char hash_config[256] = "default";
     tuple_t *hash_rules = NULL;
@@ -1673,7 +1673,7 @@ int main(int argc, char **argv)
         if (strcmp(option, "--engine") == 0) {
             baseline_config.engine = value;
         } else if (strcmp(option, "--ms-hash-profile") == 0) {
-            if (strcmp(value,"legacy") != 0 && strcmp(value,"sized") != 0 &&
+            if (strcmp(value,"mutable") != 0 && strcmp(value,"legacy") != 0 && strcmp(value,"sized") != 0 &&
                 strcmp(value,"frozen") != 0 && strcmp(value,"compact") != 0) {
                 fprintf(stderr,"invalid --ms-hash-profile: %s\n",value);
                 return EXIT_FAILURE;
@@ -1845,11 +1845,15 @@ int main(int argc, char **argv)
                                                  rule_count,hash_function);
             hash_inited = hash_ret == MS_SUCCESS;
         } else {
-            hash_ret = strcmp(hash_profile,"legacy") == 0 ?
-                ms_handler_init(&hash_handler,MS_MATCHER_TYPE_HASH,0,0) :
-                ms_hash_init_sized(&hash_handler,rule_count,hash_function);
+            if (strcmp(hash_profile,"mutable") == 0)
+                hash_ret = ms_handler_init(&hash_handler,MS_MATCHER_TYPE_HASH,0,0);
+            else if (strcmp(hash_profile,"legacy") == 0)
+                hash_ret = ms_handler_init(&hash_handler,MS_MATCHER_TYPE_HASH,100000u,96u);
+            else
+                hash_ret = ms_hash_init_sized(&hash_handler,rule_count,hash_function);
             hash_inited = hash_ret == MS_SUCCESS;
-            if (hash_ret == MS_SUCCESS && strcmp(hash_profile,"legacy") == 0)
+            if (hash_ret == MS_SUCCESS && (strcmp(hash_profile,"legacy") == 0 ||
+                                           strcmp(hash_profile,"mutable") == 0))
                 hash_ret = ms_hash_set_function(&hash_handler,hash_function);
             if (hash_ret == MS_SUCCESS && add_hash_rules(&hash_handler,hash_rules,rule_count) != 0)
                 hash_ret = MS_INVALID_PARA;
@@ -1866,7 +1870,8 @@ int main(int argc, char **argv)
             "profile_%s;hash_%s;mapping_%s;readonly_%u;capacity_%" PRIu64
             ";logical_bytes_%" PRIu64 ";batch_%u",
             hash_profile,info.function == MS_HASH_CRC32C ? "crc32c" : "djb2",
-            info.compact ? "group16" : "quotient",info.read_only,info.capacity,
+            info.compact ? (info.read_only ? "group16" : "sharded_group16") : "quotient",
+            info.read_only,info.capacity,
             info.table_bytes,baseline_config.hash_batch);
     } else if (algorithm == ALG_AC_ON_COMBO) {
         if (compile_database_atomic_only(&db, &expressions) != 0) {

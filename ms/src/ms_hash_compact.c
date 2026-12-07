@@ -1,5 +1,6 @@
 /* Copyright (c) 2026 Huawei Technologies Co., Ltd. */
 #include "ms_hash.h"
+#include "ms_hash_internal.h"
 #include "ms_allocator.h"
 #include <stddef.h>
 #include <string.h>
@@ -11,19 +12,8 @@
 
 #define GROUP_SLOTS 16u
 
-typedef struct {
-  uint64_t lo, hi;
-  uint32_t alias;
-  uint32_t reserved;
-} compact_entry;
+typedef ms_hash_compact_entry compact_entry;
 _Static_assert(sizeof(compact_entry) == 24u, "compact entry layout changed");
-
-struct ms_hash_compact {
-  uint16_t *tags; /* Zero means empty. Groups contain 16 adjacent tags. */
-  compact_entry *entries;
-  uint64_t capacity;
-  uint32_t group_mask;
-};
 
 typedef struct { uint32_t matches; int has_empty; } group_result;
 
@@ -175,6 +165,7 @@ int hash_compact_build(ms_hash **out, const void *keys, const uint32_t *aliases,
 void hash_compact_free(ms_hash *table) {
   struct ms_hash_compact *c = table->compact;
   if (c != NULL) {
+    if (c->mutable != NULL) hash_mutable_free(table);
     ms_database_aligned_free(c->entries);
     ms_database_aligned_free(c->tags);
     ms_database_free(c);

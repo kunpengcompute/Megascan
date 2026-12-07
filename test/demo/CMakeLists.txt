@@ -111,6 +111,26 @@ target_link_libraries(test_hash_optimized PRIVATE ms Threads::Threads)
 set_target_properties(test_hash_optimized PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
+add_executable(test_hash_mutable 920hg/test_hash_mutable.c)
+target_compile_features(test_hash_mutable PRIVATE c_std_11)
+target_include_directories(test_hash_mutable PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../ms/include)
+target_link_libraries(test_hash_mutable PRIVATE ms Threads::Threads)
+set_target_properties(test_hash_mutable PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
+add_executable(bench_hash_mutable 920hg/bench_hash_mutable.c)
+target_compile_features(bench_hash_mutable PRIVATE c_std_11)
+target_compile_options(bench_hash_mutable PRIVATE -O2 -DNDEBUG -Wall -Wextra)
+# Allow LD_LIBRARY_PATH to select a retained libms for the same API benchmark.
+# Some toolchains default to DT_RPATH, which would override that selection.
+target_link_options(bench_hash_mutable PRIVATE -Wl,--enable-new-dtags)
+target_link_libraries(bench_hash_mutable PRIVATE ms demo_baseline_engine Threads::Threads)
+set_target_properties(bench_hash_mutable PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+if(MS_ENABLE_DPDK_BASELINE)
+    target_compile_definitions(bench_hash_mutable PRIVATE MS_DEMO_HAVE_DPDK=1)
+endif()
+
 if(MS_DEMO_BENCHMARK_ONLY)
     return()
 endif()

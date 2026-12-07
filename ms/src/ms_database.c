@@ -15,11 +15,9 @@
 #include "ms_compile.h"
 #include "ms_database_internal.h"
 #include "ms_hash.h"
+#include "ms_hash_internal.h"
 #include "ms_rule.h"
 #include "ms_rule_internal.h"
-
-#define HASH_DEFAULT_BUCKET_SIZE 100000
-#define IPV4_TUPLE_SIZE 16
 
 static bool ms_database_has_combination_rules(const uint32_t *flags,
                                               uint32_t elements) {
@@ -67,15 +65,9 @@ static int ms_database_init_state(ms_database_t *db, ms_matcher_type type,
 
   switch (type) {
   case MS_MATCHER_TYPE_HASH:
-    buckets = buckets ? buckets : HASH_DEFAULT_BUCKET_SIZE;
-    ret = hash_table_create((ms_hash **)&db->ms_matcher, buckets,
-                            IPV4_TUPLE_SIZE);
+    ret = hash_table_init_backend((ms_hash **)&db->ms_matcher,buckets,
+                                   secondary_buckets);
     if (ret != MS_SUCCESS) {
-      return ret;
-    }
-    ret = hash_table_build(db->ms_matcher, secondary_buckets);
-    if (ret != MS_SUCCESS) {
-      (void)hash_table_destroy(db->ms_matcher);
       db->ms_matcher = NULL;
       return ret;
     }

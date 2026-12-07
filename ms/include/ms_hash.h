@@ -37,7 +37,7 @@ typedef struct __ms_hash {
   hash_calc_func hash_func;
 
   int build_ok;
-  uint64_t rule_count;
+  uint64_t rule_count; /* Chains/immutable table; mutable counts are per shard. */
   int read_only;
   ms_hash_function_t function;
   struct ms_hash_compact *compact;

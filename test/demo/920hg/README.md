@@ -1,6 +1,8 @@
 # Megascan 920/HG 性能测试
 
-HASH 新增按容量预留、冻结只读和紧凑 16 字节查询配置；独立 `bench_920hg` 的 HASH 默认使用 `compact + auto`，库的旧初始化接口仍保留可变表语义。API、配置和标量/批量对照步骤见 [HASH 优化说明](../../../docs/zh/hash_optimization.md)。
+HASH 的旧初始化入口在桶参数均为零时使用可变紧凑表，继续支持原有增删查接口；显式桶参数保留链表语义。`bench_920hg` 和 demo benchmark 的 HASH 默认使用 `mutable + auto`，只读参考可显式选择 `compact`。API、配置和标量/批量对照步骤见 [HASH 优化说明](../../../docs/zh/hash_optimization.md)。
+
+持续计时、全规则域采样、独立 worker 语料和查询/增删混合负载使用 `bench_hash_mutable`，由 `test/script/test_hash_mutable.py` 调度。该程序通过同一套旧接口分别加载新旧 `libms.so`，并核对实际库路径；动态 DPDK 对照使用明确的读写并发保护和插入预留空间。
 
 ## 数据生成逻辑
 

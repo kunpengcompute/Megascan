@@ -9,6 +9,7 @@ add_library(ms SHARED
     src/expr/ms_expr_scan_stream.c
     src/ms_hash.c
     src/ms_hash_compact.c
+    src/ms_hash_mutable.c
     src/ms_hash_api.c
     src/ms_ac.c
     src/ms_acdb.c

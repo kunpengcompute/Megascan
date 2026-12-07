@@ -17,7 +17,7 @@ typedef enum {
 
 typedef struct {
   uint64_t rule_count;
-  uint64_t capacity; /* Chain heads for mutable tables; slots for compact tables. */
+  uint64_t capacity; /* Legacy chain heads, or total compact slots. */
   uint64_t table_bytes; /* Logical allocations; excludes allocator overhead. */
   uint32_t read_only;
   uint32_t compact;
@@ -39,16 +39,20 @@ int ms_hash_build_readonly16(ms_handler_t *handler, const void *keys,
                              const uint32_t *aliases, uint32_t count,
                              ms_hash_function_t function);
 
-/* Publish a chained table as immutable. No operation may be active during
+/* Publish a mutable table as immutable. No operation may be active during
  * this call. Subsequent add/remove/function changes return MS_READ_ONLY.
  * Readers may then share it without locks. Destruction still requires that
  * all readers have stopped. There is deliberately no in-place thaw API. */
 int ms_hash_freeze(ms_handler_t *handler);
 /* Select a built-in function before inserting keys; no active operations. */
 int ms_hash_set_function(ms_handler_t *handler, ms_hash_function_t function);
+/* Capacity/byte totals may sample different instants during concurrent writes;
+ * quiesce writers when an exact diagnostic snapshot is required. */
 int ms_hash_get_info(const ms_handler_t *handler, ms_hash_info_t *info);
 
-/* Compact immutable tables only. 1..64 keys, each pointing to 16 bytes.
+/* Tables built by ms_hash_build_readonly16 only; the adaptive default backend
+ * does not support this optional API, including after explicit freezing.
+ * 1..64 keys, each pointing to 16 bytes.
  * hit_mask uses bit i for key i; aliases for misses are zero. Call success is
  * MS_SUCCESS even when all keys miss. Inputs/output arrays must not overlap. */
 int ms_hash_lookup16_bulk(const ms_handler_t *handler,

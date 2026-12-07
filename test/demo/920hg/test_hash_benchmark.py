@@ -23,7 +23,7 @@ def main():
             raise RuntimeError('command failed: %s\n%s\n%s' % (cmd, result.stdout, result.stderr))
         return result
 
-    configurations = [(profile, function, 1) for profile in ['legacy', 'sized', 'frozen', 'compact']
+    configurations = [(profile, function, 1) for profile in ['mutable', 'legacy', 'sized', 'frozen', 'compact']
                       for function in ['djb2', 'crc']]
     configurations += [('compact', 'crc', n) for n in [2, 7, 32, 64]]
     if a.dpdk:

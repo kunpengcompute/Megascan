@@ -16,6 +16,7 @@
 #include "ms_allocator.h"
 #include "ms_compile.h"
 #include "ms_hash.h"
+#include "ms_hash_internal.h"
 #include "ms_rule.h"
 #include "ms_rule_internal.h"
 #include "ms_runtime.h"
@@ -67,19 +68,11 @@ int ms_rule_add_direct(ms_handler_t *handler, ms_rule_t *rule,
     return MS_INVALID_PARA;
   }
 
+  if (handler->type == MS_MATCHER_TYPE_HASH)
+    return hash_table_add_rules(handler->ms_matcher,rule,rule_num);
+
   for (i = 0; i < rule_num; i++) {
     switch (handler->type) {
-    case MS_MATCHER_TYPE_HASH:
-      ret = hash_table_add(handler->ms_matcher, rule[i].alias, rule[i].key,
-                           rule[i].key_len);
-      /*
-       * Batch hash insertion keeps the already inserted part on error
-       * and returns the failure to the caller.
-       */
-      if (ret) {
-        return ret;
-      }
-      break;
     case MS_MATCHER_TYPE_AC:
       if (handler->is_built) {
         return MS_BUILT_ALREADY;
@@ -122,6 +115,9 @@ int ms_rule_add_database_direct(ms_database_t *db, ms_rule_t *rule,
     return MS_INVALID_PARA;
   }
 
+  if (db->type == MS_MATCHER_TYPE_HASH)
+    return hash_table_add_rules(db->ms_matcher,rule,rule_num);
+
   if (db->type == MS_MATCHER_TYPE_AC &&
       db->backend == MS_DATABASE_BACKEND_COMPACT_AC) {
     if (db->is_built) {
@@ -136,13 +132,6 @@ int ms_rule_add_database_direct(ms_database_t *db, ms_rule_t *rule,
 
   for (i = 0; i < rule_num; i++) {
     switch (db->type) {
-    case MS_MATCHER_TYPE_HASH:
-      ret = hash_table_add(db->ms_matcher, rule[i].alias, rule[i].key,
-                           rule[i].key_len);
-      if (ret) {
-        return ret;
-      }
-      break;
     case MS_MATCHER_TYPE_AC:
       if (db->is_built) {
         return MS_BUILT_ALREADY;

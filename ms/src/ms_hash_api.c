@@ -1,5 +1,6 @@
 /* Copyright (c) 2026 Huawei Technologies Co., Ltd. */
 #include "ms_hash.h"
+#include "ms_hash_internal.h"
 #include "ms_allocator.h"
 #include <stddef.h>
 #include <string.h>
@@ -59,7 +60,7 @@ int hash_table_select_function(ms_hash *table, ms_hash_function_t function) {
   if (table == NULL || function < MS_HASH_DJB2 || function > MS_HASH_AUTO)
     return MS_INVALID_PARA;
   if (table->read_only) return MS_READ_ONLY;
-  if (__atomic_load_n(&table->rule_count, __ATOMIC_RELAXED) != 0u)
+  if (hash_table_rule_count(table) != 0u)
     return MS_BUILT_ALREADY;
   if (function == MS_HASH_AUTO)
     function = crc_available() ? MS_HASH_CRC32C : MS_HASH_DJB2;
@@ -151,7 +152,9 @@ ms_hash_get_info(const ms_handler_t *handler, ms_hash_info_t *info) {
   info->read_only = table->read_only;
   info->compact = table->compact != NULL;
   info->function = table->function;
-  if (info->compact) {
+  if (hash_table_is_mutable_compact(table)) {
+    hash_mutable_info(table,info);
+  } else if (info->compact) {
     info->capacity = hash_compact_capacity(table);
     info->table_bytes = hash_compact_bytes(table);
   } else {
@@ -176,6 +179,7 @@ ms_hash_lookup16_bulk(const ms_handler_t *handler, const void *const *keys,
   for (uint32_t i = 0; i < count; i++)
     if (keys[i] == NULL) return MS_INVALID_PARA;
   table = handler->ms_matcher;
-  if (table->compact == NULL) return MS_NOT_SUPPORTED;
+  if (table->compact == NULL || hash_table_is_mutable_compact(table))
+    return MS_NOT_SUPPORTED;
   return hash_compact_bulk(table, keys, count, aliases, hit_mask);
 }
