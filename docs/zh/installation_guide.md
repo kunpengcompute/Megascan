@@ -184,36 +184,36 @@ Cleaning up / removing...
 
 ## 构建RPM软件包
 
-`build.sh`用于在AArch64环境构建RPM，执行前需要安装打包工具：
+1. `build.sh`用于在AArch64环境构建RPM，执行前需要安装打包工具：
 
-```bash
-sudo dnf install -y rpm-build tar
-```
+    ```bash
+    sudo dnf install -y rpm-build tar
+    ```
 
-安装成功后，`dnf`命令末尾通常显示：
+2. 安装成功后，`dnf`命令末尾通常显示：
 
-```text
-Complete!
-```
+    ```text
+    Complete!
+    ```
 
-在源码根目录执行：
+3. 在源码根目录执行：
 
-```bash
-chmod +x build.sh
-./build.sh
-```
+    ```bash
+    chmod +x build.sh
+    ./build.sh
+    ```
 
-生成的软件包位于`output`目录，可执行以下命令确认：
+4. 生成的软件包位于`output`目录，可执行以下命令确认：
 
-```bash
-ls -1 output/*.rpm
-```
+    ```bash
+    ls -1 output/*.rpm
+    ```
 
-回显示例：
+    回显示例：
 
-```text
-output/boostkit-ms-release-1.0.0.oe2203.aarch64.rpm
-```
+    ```output
+    output/boostkit-ms-release-1.0.0.oe2203.aarch64.rpm
+    ```
 
 该脚本会重新构建源码并整理打包目录，不建议用于仅需要`libms.so`的日常增量编译。
 
