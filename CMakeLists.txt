@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.22.0)
 project(Megascan C)
+include(CTest)
 
 option(MS_BUILD_BASELINE_BENCHMARK "Build the standalone demo benchmark and optional engines" OFF)
 option(MS_BENCHMARK_USE_EXISTING_MS "Link the benchmark to an existing output/lib/libms.so" OFF)

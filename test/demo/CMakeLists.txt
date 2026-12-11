@@ -137,6 +137,36 @@ if(MS_ENABLE_DPDK_BASELINE)
     set_target_properties(test_dpdk_lf_qsbr PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 endif()
 
+add_executable(test_baseline_engine test_baseline_engine.c)
+target_compile_features(test_baseline_engine PRIVATE c_std_11)
+target_compile_options(test_baseline_engine PRIVATE -Wall -Wextra)
+target_link_libraries(test_baseline_engine PRIVATE demo_baseline_engine)
+set_target_properties(test_baseline_engine PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
+# Keep these assertion-based unit regressions runnable without CUnit, DPDK or
+# Rust. The optional adapter branches run against real engines when enabled.
+add_custom_target(ms_regression_tests DEPENDS
+    test_hash_optimized test_hash_mutable test_baseline_engine)
+if(BUILD_TESTING)
+    add_test(NAME hash_optimized COMMAND $<TARGET_FILE:test_hash_optimized>)
+    add_test(NAME hash_mutable COMMAND $<TARGET_FILE:test_hash_mutable>)
+    add_test(NAME baseline_adapter COMMAND $<TARGET_FILE:test_baseline_engine>)
+    set_tests_properties(hash_optimized hash_mutable PROPERTIES
+        LABELS "unit;hash" TIMEOUT 180)
+    set_tests_properties(baseline_adapter PROPERTIES
+        LABELS "unit;baseline" TIMEOUT 180)
+    if(MS_ENABLE_DAACHORSE_BASELINE)
+        add_test(NAME baseline_daachorse_rust
+            COMMAND ${DEMO_CARGO_EXECUTABLE} test --release --locked --offline
+                --manifest-path ${DEMO_DAAC_CRATE}/Cargo.toml
+                --target-dir ${DEMO_DAAC_TARGET_DIR} --lib)
+        set_tests_properties(baseline_daachorse_rust PROPERTIES
+            LABELS "unit;baseline;daachorse" TIMEOUT 180
+            WORKING_DIRECTORY ${DEMO_DAAC_CRATE})
+    endif()
+endif()
+
 if(MS_DEMO_BENCHMARK_ONLY)
     return()
 endif()

@@ -203,15 +203,15 @@ static void guard_pages(void) {
   CHECK(munmap(memory,(size_t)page*2u)==0);
 }
 
-static size_t alloc_calls, live_allocs, fail_from;
+static size_t alloc_calls, live_allocs, fail_from, fail_once_at;
 static void *test_alloc(size_t bytes) {
   alloc_calls++;
-  if(fail_from && alloc_calls>=fail_from)return NULL;
+  if((fail_from && alloc_calls>=fail_from) || alloc_calls==fail_once_at)return NULL;
   void *p=malloc(bytes); if(p)live_allocs++; return p;
 }
 static void *test_calloc(size_t n,size_t bytes) {
   alloc_calls++;
-  if(fail_from && alloc_calls>=fail_from)return NULL;
+  if((fail_from && alloc_calls>=fail_from) || alloc_calls==fail_once_at)return NULL;
   void *p=calloc(n,bytes); if(p)live_allocs++; return p;
 }
 static void test_free(void *p) { CHECK(live_allocs>0); live_allocs--; free(p); }
@@ -223,7 +223,7 @@ static void allocation_failures(void) {
     CHECK(h.ms_matcher==NULL && live_allocs==0);
     CHECK(ms_set_database_allocator(NULL,NULL,NULL)==MS_SUCCESS);
   }
-  for(unsigned cleanup=0;cleanup<2;cleanup++) {
+  for(unsigned cleanup=0;cleanup<2;cleanup++)for(size_t point=1;point<=2;point++) {
     ms_handler_t h={0}; alloc_calls=live_allocs=fail_from=0;
     CHECK(ms_set_database_allocator(test_alloc,test_calloc,test_free)==MS_SUCCESS);
     CHECK(ms_handler_init(&h,MS_MATCHER_TYPE_HASH,0,0)==MS_SUCCESS);
@@ -237,18 +237,100 @@ static void allocation_failures(void) {
       uint8_t key[16];make_key(key,i);ms_rule_t r={0,key_length(i),key};
       CHECK(ms_remove_rule(&h,&r,1)==MS_SUCCESS);
     }
-    fail_from=alloc_calls+1;
+    ms_hash_info_t before=info(&h);
+    fail_from=alloc_calls+point;
     uint8_t key[16];make_key(key,count-1);
     ms_rule_t update={123,key_length(count-1),key};
     CHECK(ms_add_rule(&h,&update,1)==MS_SUCCESS);
     make_key(key,999);ms_rule_t next={999,key_length(999),key};
     CHECK(ms_add_rule(&h,&next,1)==MS_MALLOC_FAIL);
+    ms_hash_info_t after=info(&h);
+    CHECK(after.rule_count==before.rule_count && after.capacity==before.capacity &&
+          after.table_bytes==before.table_bytes);
     for(uint32_t i=cleanup?30:0;i<count;i++)expect(&h,i,1,i==count-1?123:i);
     expect(&h,999,0,0); fail_from=0;
     CHECK(ms_add_rule(&h,&next,1)==MS_SUCCESS); expect(&h,999,1,999);
     CHECK(ms_handler_destroy(&h)==MS_SUCCESS && live_allocs==0);
     CHECK(ms_set_database_allocator(NULL,NULL,NULL)==MS_SUCCESS);
   }
+}
+
+/* Empty-table reservation is advisory. Failure of either allocation in the
+ * reservation must still allow ordinary insertion to finish the batch. */
+static void reservation_failure_falls_back(void) {
+  enum { COUNT=1024 };
+  uint8_t keys[COUNT][16];ms_rule_t rules[COUNT];
+  for(uint32_t i=0;i<COUNT;i++) {
+    make_key(keys[i],i);rules[i]=(ms_rule_t){i,16,keys[i]};
+  }
+  for(size_t point=1;point<=2;point++) {
+    ms_handler_t h={0};alloc_calls=live_allocs=fail_from=fail_once_at=0;
+    CHECK(ms_set_database_allocator(test_alloc,test_calloc,test_free)==MS_SUCCESS);
+    CHECK(ms_handler_init(&h,MS_MATCHER_TYPE_HASH,0,0)==MS_SUCCESS);
+    CHECK(ms_set_hash_func(&h,constant_hash)==MS_SUCCESS);
+    fail_once_at=alloc_calls+point;
+    CHECK(ms_add_rule(&h,rules,COUNT)==MS_SUCCESS);
+    CHECK(alloc_calls>=fail_once_at && info(&h).rule_count==COUNT);
+    for(uint32_t i=0;i<COUNT;i++) {
+      ms_rule_t q={UINT32_MAX,16,keys[i]};
+      CHECK(ms_find_rule(&h,&q)==MS_SUCCESS && q.alias==i);
+    }
+    fail_once_at=0;
+    CHECK(ms_handler_destroy(&h)==MS_SUCCESS && live_allocs==0);
+    CHECK(ms_set_database_allocator(NULL,NULL,NULL)==MS_SUCCESS);
+  }
+}
+
+static void large_batch_keeps_successful_prefix(void) {
+  enum { BATCH=1024, COUNT=BATCH+11, INVALID=BATCH };
+  uint8_t keys[COUNT][16];ms_rule_t rules[COUNT];ms_handler_t h={0};
+  for(uint32_t i=0;i<COUNT;i++) {
+    make_key(keys[i],i);rules[i]=(ms_rule_t){i+1u,16,keys[i]};
+  }
+  /* Exercise the reservation path before the first invalid input. */
+  rules[INVALID].key=NULL;
+  CHECK(ms_handler_init(&h,MS_MATCHER_TYPE_HASH,0,0)==MS_SUCCESS);
+  CHECK(ms_set_hash_func(&h,constant_hash)==MS_SUCCESS);
+  CHECK(ms_add_rule(&h,rules,COUNT)==MS_INVALID_PARA);
+  CHECK(info(&h).rule_count==INVALID);
+  for(uint32_t i=0;i<COUNT;i++) {
+    ms_rule_t q={UINT32_MAX,16,keys[i]};
+    CHECK(ms_find_rule(&h,&q)==(i<INVALID?MS_SUCCESS:MS_FIND_FAIL));
+    CHECK(q.alias==(i<INVALID?i+1u:UINT32_MAX));
+  }
+  rules[INVALID].key=keys[INVALID];
+  CHECK(ms_add_rule(&h,rules+INVALID,COUNT-INVALID)==MS_SUCCESS);
+  CHECK(info(&h).rule_count==COUNT);
+  CHECK(ms_handler_destroy(&h)==MS_SUCCESS);
+
+  /* An alias update preceding a failed growth remains committed; neither the
+   * failed key nor any later key may appear. Repeating the batch can recover. */
+  memset(&h,0,sizeof(h));alloc_calls=live_allocs=fail_from=fail_once_at=0;
+  CHECK(ms_set_database_allocator(test_alloc,test_calloc,test_free)==MS_SUCCESS);
+  CHECK(ms_handler_init(&h,MS_MATCHER_TYPE_HASH,0,0)==MS_SUCCESS);
+  CHECK(ms_set_hash_func(&h,constant_hash)==MS_SUCCESS);
+  CHECK(ms_add_rule(&h,rules,12)==MS_SUCCESS);
+  rules[0].alias=UINT32_MAX;
+  /* Keep the initial 12-slot live population; the second batch item needs growth. */
+  ms_rule_t batch[BATCH];batch[0]=rules[0];
+  for(uint32_t i=1;i<BATCH;i++)batch[i]=rules[i+11u];
+  fail_from=alloc_calls+1u;
+  CHECK(ms_add_rule(&h,batch,BATCH)==MS_MALLOC_FAIL);
+  CHECK(info(&h).rule_count==12u);
+  for(uint32_t i=0;i<COUNT;i++) {
+    ms_rule_t q={0,16,keys[i]};
+    CHECK(ms_find_rule(&h,&q)==(i<12?MS_SUCCESS:MS_FIND_FAIL));
+    if(i<12)CHECK(q.alias==(i==0?UINT32_MAX:i+1u));
+  }
+  fail_from=0;
+  CHECK(ms_add_rule(&h,batch,BATCH)==MS_SUCCESS);
+  CHECK(info(&h).rule_count==COUNT);
+  for(uint32_t i=0;i<COUNT;i++) {
+    ms_rule_t q={0,16,keys[i]};
+    CHECK(ms_find_rule(&h,&q)==MS_SUCCESS && q.alias==(i==0?UINT32_MAX:i+1u));
+  }
+  CHECK(ms_handler_destroy(&h)==MS_SUCCESS && live_allocs==0);
+  CHECK(ms_set_database_allocator(NULL,NULL,NULL)==MS_SUCCESS);
 }
 
 /* A preallocated table at the live limit must reuse erased capacity. This
@@ -391,7 +473,8 @@ static void concurrency_and_database(void) {
 
 int main(void) {
   compatibility(); collisions(); model_and_churn(); guard_pages();
-  allocation_failures(); churn_without_allocation(); same_key_histories(); concurrency_and_database();
+  allocation_failures(); reservation_failure_falls_back(); large_batch_keeps_successful_prefix();
+  churn_without_allocation(); same_key_histories(); concurrency_and_database();
   puts("mutable HASH legacy API regression: PASS");
   return 0;
 }
