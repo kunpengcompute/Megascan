@@ -25,6 +25,8 @@
 #include <rte_hash_crc.h>
 #include <rte_jhash.h>
 #include <rte_lcore.h>
+#include <rte_malloc.h>
+#include <rte_rcu_qsbr.h>
 #include <rte_version.h>
 #endif
 
@@ -37,6 +39,7 @@ typedef struct { uint64_t word[2]; uint32_t alias, padding; } query;
 typedef struct {
   const char *engine, *function, *concurrency, *revision, *csv, *update_pattern;
   uint32_t rules, pool, hit_bps, update_pct, trials, warmups, sample;
+  uint32_t qsbr_dq_size, qsbr_trigger, qsbr_reclaim_max;
   uint64_t seed;
   double seconds;
   int control, workers, cpus[CPU_SETSIZE];
@@ -46,11 +49,16 @@ typedef struct {
   ms_handler_t handler;
 #ifdef MS_DEMO_HAVE_DPDK
   struct rte_hash *dpdk;
+  struct rte_rcu_qsbr *qsbr;
+  size_t qsbr_bytes;
+  uint64_t controller_reclaimed;
+  atomic_uint_fast64_t rcu_callback_errors;
 #endif
   pthread_barrier_t start, done;
   atomic_int stop;
   int phase; /* 0: corpus validation, 1: timed workload, 2: stop, 3: restore. */
   uint32_t dpdk_entries;
+  uint32_t dpdk_max_key_id;
 } shared;
 typedef struct __attribute__((aligned(64))) {
   shared *s;
@@ -58,10 +66,47 @@ typedef struct __attribute__((aligned(64))) {
   uint32_t id, cursor, write_cursor, write_count;
   uint64_t reads, hits, inserts, deletes, checksum, errors;
   uint64_t next_key;
+  uint64_t rcu_retired_total, rcu_reclaimed_total, rcu_reclaimed_round;
+  uint64_t rcu_read_sections;
   uint64_t *latencies[3]; /* read, insert, delete; instrumentation is optional. */
   uint32_t latency_count[3], latency_capacity;
   int ready;
 } worker;
+
+#ifdef MS_DEMO_HAVE_DPDK
+/* The SDK invokes reclaim callbacks synchronously on an updating thread or
+ * the explicit, externally quiescent drain caller. Per-worker counters avoid
+ * introducing a global atomic write into every reclaimed key. */
+static _Thread_local worker *rcu_worker;
+static void reclaimed_key(void *context, void *data) {
+  shared *s=context;
+  uintptr_t alias=(uintptr_t)data;
+  if(alias==0 || alias>s->o.rules)
+    atomic_fetch_add_explicit(&s->rcu_callback_errors,1,memory_order_relaxed);
+  if(rcu_worker) {
+    rcu_worker->rcu_reclaimed_total++;
+    rcu_worker->rcu_reclaimed_round++;
+  } else s->controller_reclaimed++;
+}
+#endif
+
+static inline void read_begin(worker *w) {
+#ifdef MS_DEMO_HAVE_DPDK
+  if(w->s->qsbr) {
+    rte_rcu_qsbr_thread_online(w->s->qsbr,w->id);
+    w->rcu_read_sections++;
+  }
+#else
+  (void)w;
+#endif
+}
+static inline void read_end(worker *w) {
+#ifdef MS_DEMO_HAVE_DPDK
+  if(w->s->qsbr)rte_rcu_qsbr_thread_offline(w->s->qsbr,w->id);
+#else
+  (void)w;
+#endif
+}
 
 static uint64_t now_ns(void) {
   struct timespec t; (void)clock_gettime(CLOCK_MONOTONIC,&t);
@@ -133,6 +178,7 @@ static int erase(shared *s,const query *q) {
   if(s->dpdk){int r=rte_hash_del_key(s->dpdk,q->word);
     if(r<0){static atomic_uint messages; if(atomic_fetch_add(&messages,1)<8)
       fprintf(stderr,"DPDK delete failed ret=%d key=%" PRIu64 " lcore=%u\n",r,q->word[0],rte_lcore_id());}
+    if(r>=0 && s->qsbr && rcu_worker)rcu_worker->rcu_retired_total++;
     return r<0?MS_INVALID_PARA:MS_SUCCESS;}
 #endif
   ms_rule_t rule={q->alias,16,(uint8_t *)(void *)q->word};
@@ -147,7 +193,9 @@ static void read_one(worker *w,const query *q,int validate) {
     w->latencies[0][w->latency_count[0]++]=now_ns()-begin;
   w->reads++;
   if(r==MS_SUCCESS){w->hits++;w->checksum+=alias;
-    if(validate && alias!=q->alias)w->errors++;}
+    /* Updates only replace original keys with fresh keys. Any original key
+     * that is still found must retain its alias, including during timing. */
+    if(alias!=q->alias)w->errors++;}
   else if(r!=MS_FIND_FAIL)w->errors++;
   if(validate && ((r==MS_SUCCESS)!=(q->alias!=0)))w->errors++;
 }
@@ -155,23 +203,37 @@ static void *thread_main(void *opaque) {
   worker *w=opaque;shared *s=w->s;
   if(pin(s->o.cpus[w->id])!=0)w->ready=-1;
 #ifdef MS_DEMO_HAVE_DPDK
-  if(s->dpdk && rte_thread_register()!=0)w->ready=-1;
+  int eal_registered=0,qsbr_registered=0;
+  if(s->dpdk) {
+    if(rte_thread_register()!=0)w->ready=-1;
+    else eal_registered=1;
+  }
+  if(s->qsbr && w->ready>=0) {
+    if(rte_rcu_qsbr_thread_register(s->qsbr,w->id)!=0)w->ready=-1;
+    else qsbr_registered=1;
+  }
+  rcu_worker=w;
 #endif
   if(w->ready==0)w->ready=1;
   for(;;) {
     (void)pthread_barrier_wait(&s->start);
     if(s->phase==2)break;
     w->reads=w->hits=w->inserts=w->deletes=w->checksum=w->errors=0;
+    w->rcu_reclaimed_round=w->rcu_read_sections=0;
     memset(w->latency_count,0,sizeof(w->latency_count));
     if(w->ready<0){w->errors++;(void)pthread_barrier_wait(&s->done);continue;}
     if(s->phase==0) {
+      read_begin(w);
       for(uint32_t i=0;i<s->o.pool;i++)read_one(w,w->queries+i,1);
+      read_end(w);
     } else if(s->phase==3) {
       /* Verify every current writer key, then restore the original corpus
        * outside the measured interval. Writers own disjoint key sets. */
       for(uint32_t i=0;i<w->write_count;i++) {
         query *q=w->writes+i;uint32_t alias=0;
+        read_begin(w);
         if(find(s,q,&alias)!=MS_SUCCESS || alias!=q->alias)w->errors++;
+        read_end(w);
         if(q->word[0]!=(uint64_t)q->alias-1u) {
           if(erase(s,q)!=MS_SUCCESS)w->errors++;
           key_for(q->word,(uint64_t)q->alias-1u,s->o.seed);
@@ -181,10 +243,15 @@ static void *thread_main(void *opaque) {
     } else {
       uint32_t block=s->o.update_pct?(200u/s->o.update_pct-2u):256u;
       while(!atomic_load_explicit(&s->stop,memory_order_relaxed)) {
+        read_begin(w);
         for(uint32_t i=0;i<block;i++) {
           read_one(w,w->queries+w->cursor,0);
           if(++w->cursor==s->o.pool)w->cursor=0;
         }
+        /* Alias values are copied before leaving the read-side section. No
+         * key-store reference escapes. Go offline before acquiring a writer
+         * lock, so a queued writer cannot hold up every reader grace period. */
+        read_end(w);
         if(s->o.update_pct) {
           query *q=w->writes+w->write_cursor;
           /* Complete each pair before stopping, preserving the rule count.
@@ -213,7 +280,9 @@ static void *thread_main(void *opaque) {
     (void)pthread_barrier_wait(&s->done);
   }
 #ifdef MS_DEMO_HAVE_DPDK
-  if(s->dpdk && w->ready>0)rte_thread_unregister();
+  if(qsbr_registered)rte_rcu_qsbr_thread_unregister(s->qsbr,w->id);
+  rcu_worker=NULL;
+  if(eal_registered)rte_thread_unregister();
 #endif
   return NULL;
 }
@@ -226,7 +295,8 @@ static int parse_u32(const char *value,uint32_t *out) {
 static int parse(options *o,int argc,char **argv) {
   *o=(options){.engine="megascan",.function="default",.concurrency="rwlock",
     .revision="unspecified",.update_pattern="churn",.rules=5000000,.pool=1000000,.hit_bps=5000,
-    .trials=10,.warmups=2,.seed=9202026,.seconds=1.0,.control=-1};
+    .trials=10,.warmups=2,.seed=9202026,.seconds=1.0,.control=-1,
+    .qsbr_dq_size=262144,.qsbr_trigger=1024,.qsbr_reclaim_max=4096};
   char *cpu_text=NULL;
   for(int i=1;i<argc;i+=2) {
     if(i+1>=argc)return -1;
@@ -250,6 +320,9 @@ static int parse(options *o,int argc,char **argv) {
       else if(strcmp(key,"--warmups")==0)o->warmups=number;
       else if(strcmp(key,"--sample")==0)o->sample=number;
       else if(strcmp(key,"--seed")==0)o->seed=number;
+      else if(strcmp(key,"--qsbr-dq-size")==0)o->qsbr_dq_size=number;
+      else if(strcmp(key,"--qsbr-trigger")==0)o->qsbr_trigger=number;
+      else if(strcmp(key,"--qsbr-reclaim-max")==0)o->qsbr_reclaim_max=number;
       else return -1;
     }
   }
@@ -269,7 +342,11 @@ static int parse(options *o,int argc,char **argv) {
       o->rules<(uint32_t)o->workers ||
       (strcmp(o->engine,"megascan") && strcmp(o->engine,"megascan_readonly") && strcmp(o->engine,"dpdk_hash")) ||
       (strcmp(o->function,"default") && strcmp(o->function,"djb2") && strcmp(o->function,"crc")) ||
-      (strcmp(o->concurrency,"rwlock") && strcmp(o->concurrency,"readonly")) ||
+      (strcmp(o->concurrency,"rwlock") && strcmp(o->concurrency,"readonly") && strcmp(o->concurrency,"lf")) ||
+      (!strcmp(o->concurrency,"lf") && strcmp(o->engine,"dpdk_hash")) ||
+      o->qsbr_dq_size<16 || o->qsbr_dq_size>(1u<<24) ||
+      (o->qsbr_dq_size&(o->qsbr_dq_size-1u)) || !o->qsbr_trigger ||
+      o->qsbr_trigger>=o->qsbr_dq_size || !o->qsbr_reclaim_max || o->qsbr_reclaim_max>o->qsbr_dq_size ||
       (strcmp(o->update_pattern,"churn") && strcmp(o->update_pattern,"reinsert")) ||
       (o->update_pct && (!strcmp(o->engine,"megascan_readonly") ||
                         (!strcmp(o->engine,"dpdk_hash") && !strcmp(o->concurrency,"readonly")))))return -1;
@@ -305,7 +382,23 @@ static int build(shared *s,uint64_t (*keys)[2],uint32_t *flags) {
       p.extra_flag=RTE_HASH_EXTRA_FLAGS_RW_CONCURRENCY;
       if(o->workers>1)p.extra_flag|=RTE_HASH_EXTRA_FLAGS_MULTI_WRITER_ADD;
     }
+    if(!strcmp(o->concurrency,"lf")) {
+      p.extra_flag=RTE_HASH_EXTRA_FLAGS_RW_CONCURRENCY_LF;
+      if(o->workers>1)p.extra_flag|=RTE_HASH_EXTRA_FLAGS_MULTI_WRITER_ADD;
+    }
     *flags=p.extra_flag;s->dpdk=rte_hash_create(&p);if(!s->dpdk)return -1;
+    s->dpdk_max_key_id=(uint32_t)rte_hash_max_key_id(s->dpdk);
+    if(!strcmp(o->concurrency,"lf")) {
+      s->qsbr_bytes=rte_rcu_qsbr_get_memsize((uint32_t)o->workers);
+      s->qsbr=rte_zmalloc(NULL,s->qsbr_bytes,RTE_CACHE_LINE_SIZE);
+      if(!s->qsbr || rte_rcu_qsbr_init(s->qsbr,(uint32_t)o->workers)!=0)return -1;
+      struct rte_hash_rcu_config cfg={0};
+      cfg.v=s->qsbr;cfg.mode=RTE_HASH_QSBR_MODE_DQ;
+      cfg.dq_size=o->qsbr_dq_size;cfg.trigger_reclaim_limit=o->qsbr_trigger;
+      cfg.max_reclaim_size=o->qsbr_reclaim_max;
+      cfg.free_key_data_func=reclaimed_key;cfg.key_data_ptr=s;
+      if(rte_hash_rcu_qsbr_add(s->dpdk,&cfg)!=0)return -1;
+    }
     for(uint32_t i=0;i<o->rules;i++)
       if(rte_hash_add_key_data(s->dpdk,keys[i],(void *)(uintptr_t)(i+1u))<0)return -1;
     return 0;
@@ -406,6 +499,39 @@ static int run_round(shared *s,worker *workers,int phase,uint64_t *elapsed) {
   }
   return 0;
 }
+static void rcu_counts(shared *s,worker *w,uint64_t *retired,uint64_t *reclaimed,
+                       uint64_t *in_round,uint64_t *sections) {
+  *retired=*reclaimed=*in_round=*sections=0;
+  for(int i=0;i<s->o.workers;i++) {
+    *retired+=w[i].rcu_retired_total;*reclaimed+=w[i].rcu_reclaimed_total;
+    *in_round+=w[i].rcu_reclaimed_round;*sections+=w[i].rcu_read_sections;
+  }
+#ifdef MS_DEMO_HAVE_DPDK
+  *reclaimed+=s->controller_reclaimed;
+#endif
+}
+static int rcu_drain(shared *s,worker *w) {
+#ifdef MS_DEMO_HAVE_DPDK
+  if(s->qsbr) {
+    /* Called only after the done barrier, with every reader offline and all
+     * writers idle. Automatic reclamation remains inside timed deletes; no
+     * explicit drain is performed between timed rounds. */
+    uint64_t begin=now_ns(),retired,reclaimed,round,sections;
+    unsigned freed,pending,available;
+    do {
+      if(rte_hash_rcu_qsbr_dq_reclaim(s->dpdk,&freed,&pending,&available)!=0)return -1;
+      if(pending && !freed)return -1;
+    } while(pending);
+    rcu_counts(s,w,&retired,&reclaimed,&round,&sections);
+    if(retired!=reclaimed || atomic_load_explicit(&s->rcu_callback_errors,memory_order_relaxed))return -1;
+    fprintf(stderr,"[qsbr] drain ns=%" PRIu64 " retired=%" PRIu64 " reclaimed=%" PRIu64 " pending=0\n",
+      now_ns()-begin,retired,reclaimed);
+  }
+#else
+  (void)s;(void)w;
+#endif
+  return 0;
+}
 static int output(FILE *f,shared *s,worker *w,uint32_t trial,uint64_t elapsed,
                      uint64_t compile_ns,uint32_t flags) {
   uint64_t reads=0,hits=0,inserts=0,deletes=0,checksum=0,errors=0;
@@ -431,11 +557,26 @@ static int output(FILE *f,shared *s,worker *w,uint32_t trial,uint64_t elapsed,
     else actual="unreported";
   }
   double seconds=(double)elapsed/1e9;
-  fprintf(f,"%s,%s,%s,%s,%u,%u,%d,%u,%u,%u,%u,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%.3f,%.3f,%.3f,%.3f,%.8f,%" PRIu64 ",%" PRIu64 ",%u,%u,%" PRIu64 ",%u,%u,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%u,%u,%u,%" PRIu64 ",%" PRIu64 ",%u,%s,%s\n",
+  fprintf(f,"%s,%s,%s,%s,%u,%u,%d,%u,%u,%u,%u,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%.3f,%.3f,%.3f,%.3f,%.8f,%" PRIu64 ",%" PRIu64 ",%u,%u,%" PRIu64 ",%u,%u,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%u,%u,%u,%" PRIu64 ",%" PRIu64 ",%u,%s,%s",
     s->o.engine,s->o.revision,version,s->o.function,trial,s->o.rules,s->o.workers,s->o.pool,s->o.hit_bps,s->o.update_pct,flags,
     s->o.seed,elapsed,reads,hits,inserts,deletes,(reads+inserts+deletes)/seconds,reads/seconds,inserts/seconds,deletes/seconds,
     reads?(double)hits/reads:0.0,compile_ns,rss_kb(),s->o.warmups,s->o.sample,hi.capacity,hi.compact,hi.read_only,
     p50[0],p95[0],p99[0],p50[1],p95[1],p99[1],p50[2],p95[2],p99[2],samples[0],samples[1],samples[2],errors,checksum,s->dpdk_entries,actual,s->o.update_pattern);
+  uint64_t retired,reclaimed,in_round,sections;
+  rcu_counts(s,w,&retired,&reclaimed,&in_round,&sections);
+  if(reclaimed>retired)return -1;
+  uint32_t dq=0,trigger=0,reclaim_max=0;size_t qsbr_bytes=0;
+  const char *policy="none";
+#ifdef MS_DEMO_HAVE_DPDK
+  if(s->qsbr) {
+    dq=s->o.qsbr_dq_size;trigger=s->o.qsbr_trigger;reclaim_max=s->o.qsbr_reclaim_max;
+    qsbr_bytes=s->qsbr_bytes;policy="read_block_online;offline_before_write_and_wait";
+    if(atomic_load_explicit(&s->rcu_callback_errors,memory_order_relaxed))return -1;
+  }
+#endif
+  fprintf(f,",%s,%s,%u,%u,%u,%zu,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%u\n",
+    !strcmp(s->o.engine,"megascan_readonly")?"readonly":s->o.concurrency,policy,
+    dq,trigger,reclaim_max,qsbr_bytes,sections,retired,reclaimed,in_round,retired-reclaimed,s->dpdk_max_key_id);
   return fflush(f);
 }
 
@@ -443,7 +584,7 @@ int main(int argc,char **argv) {
   shared s={0};worker *workers=NULL;pthread_t *threads=NULL;
   uint64_t (*keys)[2]=NULL;FILE *csv=NULL;
   int created=0,result=EXIT_FAILURE,barriers=0;
-  if(parse(&s.o,argc,argv)!=0){fprintf(stderr,"Invalid arguments. Required: --csv PATH; --engine megascan|megascan_readonly|dpdk_hash --rules N --queries N --hit-bps 0..10000 --update-pct 0|2|20 --update-pattern churn|reinsert --cpus LIST --control-cpu CPU --seconds N --trials N --warmups N --function default|djb2|crc --concurrency readonly|rwlock --sample N --seed N --revision LABEL\n");return result;}
+  if(parse(&s.o,argc,argv)!=0){fprintf(stderr,"Invalid arguments. Required: --csv PATH; --engine megascan|megascan_readonly|dpdk_hash --rules N --queries N --hit-bps 0..10000 --update-pct 0|2|20 --update-pattern churn|reinsert --cpus LIST --control-cpu CPU --seconds N --trials N --warmups N --function default|djb2|crc --concurrency readonly|rwlock|lf --qsbr-dq-size N --qsbr-trigger N --qsbr-reclaim-max N --sample N --seed N --revision LABEL\n");return result;}
   if(s.o.control>=0 && pin(s.o.control)!=0){perror("control affinity");return result;}
   if((uint64_t)s.o.rules*sizeof(*keys)>SIZE_MAX)goto cleanup;
   keys=malloc((size_t)s.o.rules*sizeof(*keys));if(!keys)goto cleanup;
@@ -465,12 +606,13 @@ int main(int argc,char **argv) {
   fprintf(stderr,"[phase] validation passed; warmup\n");
   for(uint32_t i=0;i<s.o.warmups;i++)if(run_round(&s,workers,1,&elapsed)!=0)goto cleanup;
   csv=fopen(s.o.csv,"wx");if(!csv){perror("new CSV file");goto cleanup;}
-  fputs("engine,revision,engine_version,hash_function,trial,rule_count,workers,query_pool_per_worker,configured_hit_bps,update_pct,dpdk_flags,seed,elapsed_ns,read_ops,read_hits,insert_ops,delete_ops,total_ops_s,read_ops_s,insert_ops_s,delete_ops_s,observed_hit_rate,compile_ns,rss_kb,warmups,latency_sample_every,capacity,compact,readonly,read_p50_ns,read_p95_ns,read_p99_ns,insert_p50_ns,insert_p95_ns,insert_p99_ns,delete_p50_ns,delete_p95_ns,delete_p99_ns,read_samples,insert_samples,delete_samples,errors,checksum,dpdk_reserved_entries,hash_function_actual,update_pattern\n",csv);
+  fputs("engine,revision,engine_version,hash_function,trial,rule_count,workers,query_pool_per_worker,configured_hit_bps,update_pct,dpdk_flags,seed,elapsed_ns,read_ops,read_hits,insert_ops,delete_ops,total_ops_s,read_ops_s,insert_ops_s,delete_ops_s,observed_hit_rate,compile_ns,rss_kb,warmups,latency_sample_every,capacity,compact,readonly,read_p50_ns,read_p95_ns,read_p99_ns,insert_p50_ns,insert_p95_ns,insert_p99_ns,delete_p50_ns,delete_p95_ns,delete_p99_ns,read_samples,insert_samples,delete_samples,errors,checksum,dpdk_reserved_entries,hash_function_actual,update_pattern,concurrency,qsbr_policy,qsbr_dq_size,qsbr_trigger,qsbr_reclaim_max,qsbr_bytes,qsbr_read_sections,retired_total,reclaimed_total,reclaimed_in_round,pending_retired,dpdk_max_key_id\n",csv);
   fprintf(stderr,"[phase] timed trials start\n");
   for(uint32_t i=1;i<=s.o.trials;i++) {
     if(run_round(&s,workers,1,&elapsed)!=0 || output(csv,&s,workers,i,elapsed,compile_ns,flags)!=0){fprintf(stderr,"timed workload failed\n");goto cleanup;}
   }
-  if(run_round(&s,workers,3,&elapsed)!=0 || run_round(&s,workers,0,&elapsed)!=0){fprintf(stderr,"final validation failed\n");goto cleanup;}
+  if(rcu_drain(&s,workers)!=0 || run_round(&s,workers,3,&elapsed)!=0 ||
+     rcu_drain(&s,workers)!=0 || run_round(&s,workers,0,&elapsed)!=0){fprintf(stderr,"final validation failed\n");goto cleanup;}
 #ifdef MS_DEMO_HAVE_DPDK
   if(s.dpdk && rte_hash_count(s.dpdk)!=(int32_t)s.o.rules)goto cleanup;
 #endif
@@ -488,6 +630,7 @@ cleanup:
   free(workers);free(threads);free(keys);
 #ifdef MS_DEMO_HAVE_DPDK
   if(s.dpdk)rte_hash_free(s.dpdk);
+  if(s.qsbr)rte_free(s.qsbr);
 #endif
   if(s.handler.ms_matcher)ms_handler_destroy(&s.handler);
   return result;

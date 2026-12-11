@@ -128,7 +128,13 @@ target_link_libraries(bench_hash_mutable PRIVATE ms demo_baseline_engine Threads
 set_target_properties(bench_hash_mutable PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 if(MS_ENABLE_DPDK_BASELINE)
-    target_compile_definitions(bench_hash_mutable PRIVATE MS_DEMO_HAVE_DPDK=1)
+    target_compile_definitions(bench_hash_mutable PRIVATE MS_DEMO_HAVE_DPDK=1 ALLOW_EXPERIMENTAL_API)
+    add_executable(test_dpdk_lf_qsbr 920hg/test_dpdk_lf_qsbr.c)
+    target_compile_features(test_dpdk_lf_qsbr PRIVATE c_std_11)
+    target_compile_definitions(test_dpdk_lf_qsbr PRIVATE ALLOW_EXPERIMENTAL_API)
+    target_compile_options(test_dpdk_lf_qsbr PRIVATE -O2 -Wall -Wextra)
+    target_link_libraries(test_dpdk_lf_qsbr PRIVATE demo_baseline_engine Threads::Threads)
+    set_target_properties(test_dpdk_lf_qsbr PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 endif()
 
 if(MS_DEMO_BENCHMARK_ONLY)

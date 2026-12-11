@@ -294,3 +294,34 @@ python3 test/script/test_hash_mutable.py \
 三方对比固定同一 CRC32C 回调语义，并保留独立默认函数对比。DPDK 24.11 使用 RW_CONCURRENCY，多 worker 再开启 MULTI_WRITER_ADD；预留至少 `ceil(N/0.75)` 和每线程缓存所需余量，输出实际预留及槽容量。这个配置用于比较安全并发增删查；无更新保护的 DPDK 只用于独立的 `readonly` 对照。本基准尚未覆盖 DPDK 的无锁读、QSBR 回收等其他配置，不能将 RW 锁模式的表现视为 DPDK 的性能上限。
 
 输出 `comparison.csv` 的 `new_over_reference` 为新表吞吐除以参考吞吐；大于 1 表示新表更快。动态场景看 `total_ops_s`，同时检查读写分项和错误数；不可与只读 batch=32 的历史吞吐直接相除。实测报告和原始结果保存在忽略目录中，不随源码入库。
+
+## 8. DPDK LF 与安全回收对照
+
+`bench_hash_mutable --engine dpdk_hash --concurrency lf` 使用 DPDK 24.11 的 `RW_CONCURRENCY_LF`；多个 worker 时同时开启 `MULTI_WRITER_ADD`。CSV 的实际 flags 为单核32、多核34。Megascan继续走默认可变表的旧标量接口，三方对照均使用同一基准程序，不改变核心库实现。
+
+LF接入集成QSBR延迟队列。每个worker只在读块期间online：2%更新时读98次，20%时读8次；alias复制完成后offline，再执行删除和插入。等待写锁、阶段屏障时没有仍被QSBR追踪的读引用。队列默认262144项，达到1024项尝试回收，每次最多4096项；三项可分别通过 `--qsbr-dq-size`、`--qsbr-trigger`、`--qsbr-reclaim-max` 指定。
+
+自动回收包含在更新计时内。正式轮次之间不额外清空队列；所有计时轮次结束、以及恢复原始key后，才在读者全部offline且写者空闲时显式排空，并验证退休数等于回收数、积压为零。本SDK的显式排空接口标为experimental，基准目标通过 `ALLOW_EXPERIMENTAL_API` 显式启用，核心Megascan库不依赖该接口。
+
+计时期间每次命中也检查alias是否正确，三方执行相同检查。未命中是否符合恢复后的规则集，则在计时前后遍历完整查询池验证；不能在并发删除时把所有原始命中key的未命中都当作错误。
+
+```bash
+cmake --build BUILD --target bench_hash_mutable test_dpdk_lf_qsbr --parallel 4
+BUILD/bin/test_dpdk_lf_qsbr
+python3 test/demo/920hg/test_hash_mutable_benchmark.py \
+  --bench BUILD/bin/bench_hash_mutable --workdir NEW_INTEGRATION_DIR \
+  --cpus IDLE_CPU_A,IDLE_CPU_B --dpdk
+
+python3 test/script/test_hash_mutable.py \
+  --bench BUILD/bin/bench_hash_mutable --library-dir "$PWD/output/lib" \
+  --sdk-library-dir /path/to/dpdk-24.11/lib \
+  --output NEW_LF_RESULTS_DIR --suite lf --modes both \
+  --node IDLE_NUMA --control-cpu OUTSIDE_CPU \
+  --seconds 1 --trials 10 --warmups 2
+```
+
+`lf`套件为500/1000/5000/9000万规则、单核/单NUMA、2%/20%更新，配置初始命中50%，Megascan/DPDK RW/DPDK LF三方同期运行，共48个配置。无需指定旧链表库。`lf-pilot`仅使用500万规则，共12个配置，可在正式测试前短测。两者都不包含七种命中率的纯查询完整矩阵。
+
+新增CSV字段包括 `concurrency`、`qsbr_policy`、队列配置、QSBR状态字节、读区次数、累计退休/回收数、当轮自动回收数及轮末积压。轮末快照不是瞬时积压峰值，不能据此断言队列从未出现更高占用。`dpdk_max_key_id`包含SDK为lcore缓存保留的额外位置，容量复用压力测试须超过该值，而不只是超过规则数。进程RSS仍包含输入、查询池、队列和运行库。
+
+保护测试保留真实payload读引用，确认删除后仍不能回收，读者offline后才能释放；同时用自动回收循环超过整个key store容量。集成测试另测单/多线程持续换key并核对最终key、alias、规则数及回收计数。DPDK SDK本身没有因此被重新编译为Sanitizer版本；工具验证应明确实际覆盖的基准与适配代码范围。
