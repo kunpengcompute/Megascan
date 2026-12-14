@@ -4,7 +4,8 @@
 # CI unit test for Megascan:
 #   1) 安装 build 作业产出的 RPM（缺失则兜底本地构建）
 #   2) python3 build.py 构建 UT
-#   3) 运行 UT 并解析 CUnit Run Summary 判定结果
+#   3) 运行独立 HASH / C 适配层 UT
+#   4) 运行 UT 并解析 CUnit Run Summary 判定结果
 ##############################################################
 set -eu
 
@@ -36,7 +37,11 @@ export LD_LIBRARY_PATH="/usr/local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 cd test
 python3 build.py testdemo_ut debug
 
-# 3) 运行 UT。入口固定 return 0，不能只看退出码，须解析 Run Summary
+# 3) 运行独立回归 UT，避免只有 benchmark 构建了这些目标却没有执行。
+cmake --build build --target ms_regression_tests --parallel 2
+ctest --test-dir build -L unit --output-on-failure --no-tests=error
+
+# 4) 运行 UT。入口固定 return 0，不能只看退出码，须解析 Run Summary
 set +e
 test_log=$(./build/bin/testdemo_ut 2>&1)
 run_ret=$?

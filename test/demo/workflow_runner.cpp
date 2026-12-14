@@ -27,14 +27,11 @@
 #include <string>
 #include <vector>
 
-namespace {
+#ifndef MS_DEMO_DPDK_EXPECTED_VERSION
+#define MS_DEMO_DPDK_EXPECTED_VERSION "24.11.0"
+#endif
 
-const char *RAW_HEADER =
-    "machine,algorithm,mode,trial,rule_count,atomic_rule_count,"
-    "combination_rule_count,query_count,payload_size,configured_hit_rate,"
-    "observed_hit_rate,expected_hits,actual_matches,expected_ids,reported_ids,"
-    "expected_candidates,total_bytes,elapsed_ns,query_ops,throughput_gib_s,"
-    "compile_ns,rss_compile_growth_kb,warmups,timing_scope,workers,cpu_list";
+namespace {
 
 const char *RAW_DELETE_HEADER =
     "machine,algorithm,trial,rule_count,atomic_rule_count,"
@@ -54,6 +51,10 @@ struct Options {
     std::string out_dir;
     std::string machine;
     std::string algorithm;
+    std::string engine = "megascan";
+    std::string daac_prefilter = "true";
+    std::string dpdk_hash_function = "default";
+    std::string dpdk_expected_version = MS_DEMO_DPDK_EXPECTED_VERSION;
     std::string cpu_list = "1-95";
     std::string left_result;
     std::string right_result;
@@ -76,6 +77,7 @@ struct Options {
     unsigned quick_rule_count = 500000;
     unsigned quick_hit_bps = 5000;
     unsigned perf_frequency = 199;
+    unsigned dpdk_mem_mb = 1024;
     double min_speedup = 1.30;
     bool build_megascan = true;
     bool fresh_build = true;
@@ -91,6 +93,22 @@ struct Options {
 };
 
 static bool parse_unsigned(const char *text, unsigned &value);
+
+static bool engine_supports(const Options &options, const std::string &algorithm)
+{
+    if (options.engine == "megascan") return true;
+    if (options.engine == "dpdk_hash") return algorithm == "hash";
+    return algorithm == "ac" || algorithm == "ac_on_combo";
+}
+
+static void append_engine_options(const Options &options,
+                                  std::vector<std::string> &command)
+{
+    command.insert(command.end(), {"--engine", options.engine,
+        "--dpdk-mem-mb", std::to_string(options.dpdk_mem_mb),
+        "--daac-prefilter", options.daac_prefilter,
+        "--dpdk-hash-function", options.dpdk_hash_function});
+}
 
 static bool exists(const std::string &path)
 {
@@ -532,35 +550,52 @@ static std::vector<std::string> split(const std::string &text, char delimiter)
     return values;
 }
 
-static int compile_benchmark(const Options &options, const std::string &binary)
+static int build_standalone_benchmark(const Options &options,
+                                      const std::string &binary, bool profiling)
 {
-    std::string build = options.root + "/build";
+    std::string build = options.root + (profiling ? "/build-profile" : "/build");
     std::string marker = options.out_dir + "/.build_started";
-    if (options.build_megascan) {
+    if (options.build_megascan || profiling) {
         { std::ofstream started(marker); }
         if (options.fresh_build && remove_tree(build) != 0 && errno != ENOENT) {
             std::cerr << "清理构建目录失败：" << build << '\n';
             return 1;
         }
-        if (run_command({"cmake", "-S", options.root, "-B", build,
-                         "-DCMAKE_BUILD_TYPE=Release", "-DMS_ENABLE_PROFILING=OFF"}) != 0) return 1;
-        std::vector<std::string> command = {"cmake", "--build", build, "--parallel"};
-        const char *jobs = getenv("BUILD_JOBS");
-        command.push_back(jobs == nullptr ? std::to_string(sysconf(_SC_NPROCESSORS_ONLN)) : jobs);
-        if (options.clean_build) command.push_back("--clean-first");
-        if (run_command(command) != 0) return 1;
+    } else if (!exists(options.root + "/output/lib/libms.so")) {
+        std::cerr << "--no-build 需要已有的 output/lib/libms.so。\n";
+        return 1;
     }
+    // Use the same CMake adapter target as the demo, including its external
+    // libraries and Cargo artifact. A standalone gcc invocation loses those.
+    std::vector<std::string> configure = {"cmake", "-S", options.root, "-B", build,
+        profiling ? "-DCMAKE_BUILD_TYPE=RelWithDebInfo" : "-DCMAKE_BUILD_TYPE=Release",
+        profiling ? "-DMS_ENABLE_PROFILING=ON" : "-DMS_ENABLE_PROFILING=OFF",
+        "-DMS_BUILD_BASELINE_BENCHMARK=ON",
+        (options.build_megascan || profiling) ? "-DMS_BENCHMARK_USE_EXISTING_MS=OFF" : "-DMS_BENCHMARK_USE_EXISTING_MS=ON",
+        "-DMS_DPDK_EXPECTED_VERSION=" + options.dpdk_expected_version,
+        options.engine == "dpdk_hash" ? "-DMS_ENABLE_DPDK_BASELINE=ON" : "-DMS_ENABLE_DPDK_BASELINE=OFF",
+        options.engine == "daachorse" ? "-DMS_ENABLE_DAACHORSE_BASELINE=ON" : "-DMS_ENABLE_DAACHORSE_BASELINE=OFF"};
+    if (run_command(configure) != 0) return 1;
+    std::vector<std::string> command = {"cmake", "--build", build,
+        "--target", "bench_920hg", "--parallel"};
+    const char *jobs = getenv("BUILD_JOBS");
+    command.push_back(jobs == nullptr ? std::to_string(sysconf(_SC_NPROCESSORS_ONLN)) : jobs);
+    if ((options.build_megascan || profiling) && options.clean_build) command.push_back("--clean-first");
+    if (run_command(command) != 0) return 1;
+    if (run_command({"cmake", "-E", "copy_if_different", build + "/bin/bench_920hg", binary}) != 0 ||
+        run_command({"cmake", "-E", "copy_if_different", build + "/benchmark-engines.env",
+                     options.out_dir + "/bin/benchmark-engines.env"}) != 0) return 1;
+    return 0;
+}
+
+static int compile_benchmark(const Options &options, const std::string &binary)
+{
+    if (build_standalone_benchmark(options, binary, false) != 0) return 1;
     std::string lib = options.root + "/output/lib/libms.so";
     if (!exists(lib)) {
         std::cerr << "找不到 libms.so：" << lib << '\n';
         return 1;
     }
-    int result = run_command({"gcc", "-O2", "-DNDEBUG", "-std=gnu11", "-Wall",
-        "-Wextra", "-Werror", options.source_dir + "/bench_920hg.c",
-        "-I" + options.root + "/ms/include", "-I" + options.root + "/output/include",
-        "-L" + options.root + "/output/lib",
-        "-Wl,-rpath," + options.root + "/output/lib", "-lms", "-pthread", "-o", binary});
-    if (result != 0) return result;
     std::string symbols;
     if (capture_command({"nm", "-a", lib}, symbols) != 0 ||
         symbols.find("ms_scratch_load_stream_state") != std::string::npos ||
@@ -675,16 +710,23 @@ static int validate_environment(const Options &options, bool full)
 
 static int write_environment_log(const Options &options, bool full)
 {
-    std::string commit, hash;
+    std::string commit, hash, source_status;
     if (capture_command({"git", "-c", "safe.directory=" + options.root, "-C",
                          options.root, "rev-parse", "HEAD"}, commit) != 0) return 1;
+    if (capture_command({"git", "-c", "safe.directory=" + options.root, "-C",
+                         options.root, "status", "--porcelain"}, source_status) != 0) return 1;
     std::ofstream env(options.out_dir + "/env.log");
     if (!env) return 1;
     env << "MACHINE_TAG=" << options.machine << "\nMEGASCAN_ROOT=" << options.root
         << "\nDATA_ROOT=" << options.data_root << '\n'
         << (full ? "CPU_LIST=" + options.cpu_list : "CPU_CORE=" + std::to_string(options.cpu_core))
         << "\nTRIALS=" << options.trials << "\nWARMUPS=" << options.warmups
-        << "\nMEGASCAN_COMMIT=" << commit << "\nSOURCE_DIRTY=0\n";
+        << "\nENGINE=" << options.engine << "\nDAAC_PREFILTER=" << options.daac_prefilter
+        << "\nDPDK_MEM_MB=" << options.dpdk_mem_mb
+        << "\nDPDK_HASH_FUNCTION=" << options.dpdk_hash_function
+        << "\nDPDK_EXPECTED_VERSION=" << options.dpdk_expected_version
+        << "\nMEGASCAN_COMMIT=" << commit << "\nSOURCE_DIRTY="
+        << (source_status.empty() ? "0" : "1") << '\n';
     const std::vector<std::pair<std::string, std::string>> files = {
         {"ms_scratch_source_sha256", options.root + "/ms/src/ms_scratch.c"},
         {"ms_stream_source_sha256", options.root + "/ms/src/ms_stream.c"},
@@ -693,6 +735,8 @@ static int write_environment_log(const Options &options, bool full)
         {"bench_source_sha256", options.source_dir + "/bench_920hg.c"},
         {"driver_source_sha256", options.root + "/test/demo/workflow_runner.cpp"},
         {"summarize_source_sha256", options.root + "/test/demo/workflow_results.cpp"},
+        {"baseline_adapter_source_sha256", options.root + "/test/demo/baseline_engine.c"},
+        {"daachorse_adapter_source_sha256", options.root + "/test/demo/daachorse_adapter/src/lib.rs"},
         {"manifest_sha256", options.data_root + "/manifest.csv"}};
     for (const auto &file : files) {
         if (capture_command({"sha256sum", file.second}, hash) != 0) return 1;
@@ -704,6 +748,13 @@ static int write_environment_log(const Options &options, bool full)
         << "dynamic_delete=one_fresh_database_per_trial,predelete_validation,"
            "atomic_failure_check,timed_delete,stale_reset,postdelete_validation\n";
     if (full) env << "throughput_scope=aggregate_bytes_over_wall_clock\n";
+    std::ifstream engines(options.out_dir + "/bin/benchmark-engines.env");
+    if (!engines) {
+        std::cerr << "缺少 benchmark-engines.env 构建指纹。\n";
+        return 1;
+    }
+    env << engines.rdbuf();
+    env << '\n';
     return 0;
 }
 
@@ -732,9 +783,8 @@ static int benchmark_matrix(const Options &options, bool full, bool quick = fals
         std::ofstream target(options.out_dir + "/manifest.csv", std::ios::binary);
         target << source.rdbuf();
     }
-    std::ofstream csv(raw);
-    csv << RAW_HEADER << '\n';
-    csv.close();
+    // The benchmark owns its evolving raw CSV schema.
+    { std::ofstream csv(raw); }
     std::ofstream delete_csv(delete_raw);
     delete_csv << RAW_DELETE_HEADER << '\n';
     delete_csv.close();
@@ -784,6 +834,11 @@ static int benchmark_matrix(const Options &options, bool full, bool quick = fals
             }
         }
         for (const std::string &algorithm : algorithms) {
+            if (!engine_supports(options, algorithm)) {
+                std::cout << "跳过：引擎=" << options.engine << " 不支持算法="
+                          << algorithm << '\n';
+                continue;
+            }
             bool dynamic_delete =
                 algorithm == "ac_delete" ||
                 algorithm == "accombo_delete" ||
@@ -801,12 +856,14 @@ static int benchmark_matrix(const Options &options, bool full, bool quick = fals
                     "-T", options.machine, "-R",
                     dynamic_delete ? "1" : std::to_string(options.trials),
                     "-w", std::to_string(options.warmups)});
+                append_engine_options(options, command);
                 if (dynamic_delete) {
                     command.insert(command.end(), {"-d", delete_raw, "-I",
                         std::to_string(trial)});
                 }
-                if (full) command.insert(command.end(), {"-c", options.cpu_list});
-                std::cout << "运行：算法=" << algorithm << " 规则=" << field[1]
+                command.insert(command.end(), {"-c", full ? options.cpu_list :
+                                               std::to_string(options.cpu_core)});
+                std::cout << "运行：引擎=" << options.engine << " 算法=" << algorithm << " 规则=" << field[1]
                           << " 命中率=" << field[6];
                 if (dynamic_delete) {
                     std::cout << " 删除延迟轮次=" << trial;
@@ -820,8 +877,8 @@ static int benchmark_matrix(const Options &options, bool full, bool quick = fals
             }
         }
     }
-    if (!options.algorithm.empty() && !ran_case) {
-        std::cerr << "找不到指定测试项：算法=" << options.algorithm
+    if (!ran_case) {
+        std::cerr << "找不到兼容的测试项：引擎=" << options.engine << " 算法=" << options.algorithm
                   << " 规则=" << options.quick_rule_count
                   << " 命中率(bps)=" << options.quick_hit_bps << '\n';
         return 1;
@@ -854,18 +911,7 @@ static bool find_manifest_case(const Options &options, const std::string &algori
 
 static int compile_profile_benchmark(const Options &options, const std::string &binary)
 {
-    std::string build = options.root + "/build-profile";
-    if (options.fresh_build && remove_tree(build) != 0 && errno != ENOENT) return 1;
-    if (run_command({"cmake", "-S", options.root, "-B", build,
-                     "-DCMAKE_BUILD_TYPE=RelWithDebInfo", "-DMS_ENABLE_PROFILING=ON"}) != 0) return 1; // pragma: allowlist secret
-    const char *jobs = getenv("BUILD_JOBS");
-    if (run_command({"cmake", "--build", build, "--parallel",
-                     jobs == nullptr ? std::to_string(sysconf(_SC_NPROCESSORS_ONLN)) : jobs}) != 0) return 1;
-    return run_command({"gcc", "-O2", "-g3", "-fno-omit-frame-pointer", "-DNDEBUG",
-        "-std=gnu11", "-Wall", "-Wextra", "-Werror",
-        options.source_dir + "/bench_920hg.c", "-I" + options.root + "/ms/include",
-        "-I" + options.root + "/output/include", "-L" + options.root + "/output/lib",
-        "-Wl,-rpath," + options.root + "/output/lib", "-lms", "-pthread", "-o", binary});
+    return build_standalone_benchmark(options, binary, true);
 }
 
 static int profile_matrix(const Options &options)
@@ -884,16 +930,23 @@ static int profile_matrix(const Options &options)
     std::string ld = options.root + "/output/lib" + (old_ld.empty() ? "" : ":" + old_ld);
     setenv("LD_LIBRARY_PATH", ld.c_str(), 1);
 
-    for (const std::string &algorithm : {std::string("ac"), std::string("accombo")}) {
+    std::vector<std::string> algorithms = options.engine == "dpdk_hash" ?
+        std::vector<std::string>{"hash"} : options.engine == "daachorse" ?
+        std::vector<std::string>{"ac", "ac_on_combo"} :
+        std::vector<std::string>{"ac", "accombo", "ac_on_combo"};
+    for (const std::string &algorithm : algorithms) {
         std::vector<std::string> field;
-        if (!find_manifest_case(options, algorithm, field)) {
+        if (!find_manifest_case(options, algorithm == "ac_on_combo" ? "accombo" : algorithm, field)) {
             std::cerr << "找不到 profile 数据：算法=" << algorithm << '\n';
             return 1;
         }
-        for (const std::string &mode : {std::string("block"), std::string("stream-full")}) {
+        const std::vector<std::string> modes = algorithm == "hash" ?
+            std::vector<std::string>{"lookup"} :
+            std::vector<std::string>{"block", "stream-full"};
+        for (const std::string &mode : modes) {
             std::string case_dir = options.out_dir + "/" + algorithm + "_" + mode;
             mkdir_p(case_dir);
-            std::ofstream raw(case_dir + "/raw_trials.csv"); raw << RAW_HEADER << '\n'; raw.close();
+            { std::ofstream raw(case_dir + "/raw_trials.csv"); }
             pid_t bench = fork();
             if (bench == 0) {
                 cpu_set_t set; CPU_ZERO(&set); CPU_SET(options.cpu_core, &set);
@@ -907,6 +960,8 @@ static int profile_matrix(const Options &options)
                     "-s", options.data_root + "/" + field[10], "-p",
                     case_dir + "/raw_trials.csv", "-T", options.machine,
                     "-R", std::to_string(options.trials), "-w", std::to_string(options.warmups)};
+                append_engine_options(options, command);
+                command.insert(command.end(), {"-c", std::to_string(options.cpu_core)});
                 std::vector<char *> argv = command_argv(command);
                 execv(argv[0], argv.data()); _exit(127);
             }
@@ -943,7 +998,7 @@ static int profile_matrix(const Options &options)
             if (run_pipeline({"perf", "script", "-i", perf_data},
                              {"perl", options.flamegraph_dir + "/stackcollapse-perf.pl"},
                              case_dir + "/stacks.folded") != 0) return 1;
-            std::string title = options.machine + " " + algorithm + " " + mode +
+            std::string title = options.machine + " " + options.engine + " " + algorithm + " " + mode +
                 " rules=" + field[1] + " hit=" + field[6];
             if (run_redirect({"perl", options.flamegraph_dir + "/flamegraph.pl", "--title",
                               title, "--countname", "cycles", case_dir + "/stacks.folded"},
@@ -977,8 +1032,9 @@ static void usage()
         "  summarize         内部整理原始 CSV\n"
         "  compare-single    内部比较单核 920/HG 结果\n"
         "  compare-full      内部比较整机 920/HG 结果\n\n"
+        "  compare-engines   比较同口径 Megascan 与外部引擎 summary\n\n"
         "常用选项：\n"
-        "  --machine 920|hg       机器标识\n"
+        "  --machine <tag>        机器标识，例如 920、hg、920B\n"
         "  --data-root <目录>     数据目录\n"
         "  --work-root <目录>     工作目录\n"
         "  --out-dir <目录>       结果目录\n"
@@ -987,6 +1043,10 @@ static void usage()
         "  --trials <次数>        默认 1\n"
         "  --warmups <次数>       默认 0\n"
         "  --algorithm <算法>     quick 只运行指定算法\n"
+        "  --engine megascan|dpdk_hash|daachorse  默认 megascan\n"
+        "  --dpdk-mem-mb <MB>     EAL 内存预算，默认 1024\n"
+        "  --dpdk-hash-function default|crc|jhash\n"
+        "  --daac-prefilter true|false  默认 true\n"
         "  --no-build             不重新构建 Megascan\n"
         "  --keep-build           不删除现有 build 目录\n"
         "  --skip-hash|--skip-ac|--skip-accombo|--skip-ac-on-combo\n"
@@ -1002,27 +1062,39 @@ static void action_usage(const std::string &action)
                      "  --hash-hit-bps <列表> --ac-hit-bps <列表> --query-count <数量>\n"
                      "  --payload-size <字节> --combo-percent <百分数> --seed <整数>\n";
     } else if (action == "single") {
-        std::cout << "用法：megascan_demo 920hg single --machine 920|hg [测试选项]\n"
+        std::cout << "用法：megascan_demo 920hg single --machine <tag> [测试选项]\n"
                      "  --data-root <目录> --out-dir <目录> --cpu-core <编号>\n"
                      "  --trials <奇数> --warmups <次数> --no-build --keep-build --no-clean\n"
                      "  --skip-hash --skip-ac --skip-accombo --skip-ac-on-combo\n"
-                     "  --skip-dynamic-delete\n";
+                     "  --skip-dynamic-delete\n"
+                     "  --engine megascan|dpdk_hash|daachorse\n"
+                     "  --dpdk-mem-mb <MB> --dpdk-hash-function default|crc|jhash\n"
+                     "  --daac-prefilter true|false\n";
     } else if (action == "full") {
-        std::cout << "用法：megascan_demo 920hg full --machine 920|hg [测试选项]\n"
+        std::cout << "用法：megascan_demo 920hg full --machine <tag> [测试选项]\n"
                      "  --data-root <目录> --out-dir <目录> --cpu-list <列表>\n"
                      "  --trials <奇数> --warmups <次数> --no-numa-interleave --allow-smt\n"
-                     "  --skip-dynamic-delete\n";
+                     "  --skip-dynamic-delete\n"
+                     "  --engine megascan|dpdk_hash|daachorse\n"
+                     "  --dpdk-mem-mb <MB> --dpdk-hash-function default|crc|jhash\n"
+                     "  --daac-prefilter true|false\n";
     } else if (action == "quick") {
-        std::cout << "用法：megascan_demo 920hg quick --machine 920|hg [选项]\n"
+        std::cout << "用法：megascan_demo 920hg quick --machine <tag> [选项]\n"
                      "  --algorithm <算法>  只运行 hash、ac、accombo、\n"
                      "                      ac_on_combo 或指定动态删除算法\n"
                      "  --rule-count <数量> --hit-rate <0..1> 或 --hit-bps <0..10000>\n"
                      "  --cpu-core <编号> --data-root <目录> --out-dir <目录>\n"
-                     "  --skip-dynamic-delete\n";
+                     "  --skip-dynamic-delete\n"
+                     "  --engine megascan|dpdk_hash|daachorse\n"
+                     "  --dpdk-mem-mb <MB> --dpdk-hash-function default|crc|jhash\n"
+                     "  --daac-prefilter true|false\n";
     } else if (action == "profile") {
-        std::cout << "用法：megascan_demo 920hg profile --machine 920|hg [选项]\n"
+        std::cout << "用法：megascan_demo 920hg profile --machine <tag> [选项]\n"
                      "  --rule-count <数量> --hit-rate <0..1> --cpu-core <编号>\n"
-                     "  --perf-frequency <频率> --flamegraph-dir <目录>\n";
+                     "  --perf-frequency <频率> --flamegraph-dir <目录>\n"
+                     "  --engine megascan|dpdk_hash|daachorse\n"
+                     "  --dpdk-mem-mb <MB> --dpdk-hash-function default|crc|jhash\n"
+                     "  --daac-prefilter true|false\n";
     } else if (action == "summarize") {
         std::cout << "用法：megascan_demo 920hg summarize --out-dir <结果目录>\n"
                      "读取 raw_trials.csv 和 raw_delete_trials.csv，生成扫描与动态删除汇总。\n";
@@ -1031,6 +1103,10 @@ static void action_usage(const std::string &action)
                      "  --920-result <summary.csv> --hg-result <summary.csv>\n"
                      "  --920-env <env.log> --hg-env <env.log>\n"
                      "  --min-speedup <比值> --output <CSV>\n";
+    } else if (action == "compare-engines") {
+        std::cout << "用法：megascan_demo 920hg compare-engines\n"
+                     "  --baseline-result <Megascan summary.csv>\n"
+                     "  --engine-result <外部引擎 summary.csv> --output <CSV>\n";
     } else {
         usage();
     }
@@ -1061,6 +1137,8 @@ static int parse_options(int argc, char **argv, Options &options)
         return argc < 2 ? 1 : 2;
     }
     options.action = argv[1];
+    const char *dpdk_expected_version = getenv("MS_DPDK_EXPECTED_VERSION");
+    if (dpdk_expected_version != nullptr) options.dpdk_expected_version = dpdk_expected_version;
     const char *home = getenv("HOME");
     const char *xdg_cache = getenv("XDG_CACHE_HOME");
     const char *work_root = getenv("WORK_ROOT");
@@ -1082,12 +1160,18 @@ static int parse_options(int argc, char **argv, Options &options)
         else if (arg == "--algorithm") {
             if (!value(options.algorithm)) return 1;
         }
+        else if (arg == "--engine") { if (!value(options.engine)) return 1; }
+        else if (arg == "--daac-prefilter") { if (!value(options.daac_prefilter)) return 1; }
+        else if (arg == "--dpdk-hash-function") { if (!value(options.dpdk_hash_function)) return 1; }
+        else if (arg == "--dpdk-mem-mb") { if (++i >= argc || !parse_unsigned(argv[i], options.dpdk_mem_mb)) return 1; }
         else if (arg == "--work-root") { if (!value(options.work_root)) return 1; }
         else if (arg == "--data-root") { if (!value(options.data_root)) return 1; data_explicit = true; }
         else if (arg == "--out-dir") { if (!value(options.out_dir)) return 1; }
         else if (arg == "--cpu-list") { if (!value(options.cpu_list)) return 1; }
         else if (arg == "--920-result") { if (!value(options.left_result)) return 1; }
         else if (arg == "--hg-result") { if (!value(options.right_result)) return 1; }
+        else if (arg == "--baseline-result") { if (!value(options.left_result)) return 1; }
+        else if (arg == "--engine-result") { if (!value(options.right_result)) return 1; }
         else if (arg == "--output") { if (!value(options.compare_output)) return 1; }
         else if (arg == "--920-env") { if (!value(options.left_env)) return 1; }
         else if (arg == "--hg-env") { if (!value(options.right_env)) return 1; }
@@ -1142,11 +1226,18 @@ static int parse_options(int argc, char **argv, Options &options)
         std::cerr << "summarize 必须指定 --out-dir。\n";
         return 1;
     }
-    if ((options.action == "single" || options.action == "full" ||
-         options.action == "quick" || options.action == "profile") &&
-        options.machine != "920" && options.machine != "hg") {
-        std::cerr << "该操作必须指定 --machine 920 或 --machine hg。\n";
-        return 1;
+    if (options.action == "single" || options.action == "full" ||
+        options.action == "quick" || options.action == "profile") {
+        auto alnum = [](char ch) {
+            return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') ||
+                   (ch >= 'A' && ch <= 'Z');
+        };
+        if (options.machine.empty() || !alnum(options.machine.front()) ||
+            std::any_of(options.machine.begin(), options.machine.end(),
+                        [&](char ch) { return !alnum(ch) && ch != '_' && ch != '-' && ch != '.'; })) {
+            std::cerr << "必须指定有效的 --machine 标识，例如 920、hg 或 920B。\n";
+            return 1;
+        }
     }
     if (!options.algorithm.empty()) {
         const std::set<std::string> supported = {
@@ -1157,6 +1248,18 @@ static int parse_options(int argc, char **argv, Options &options)
             std::cerr << "--algorithm 仅用于 quick，且必须指定受支持的算法。\n";
             return 1;
         }
+        if (!engine_supports(options, options.algorithm)) {
+            std::cerr << "引擎 " << options.engine << " 不支持算法 " << options.algorithm << '\n';
+            return 1;
+        }
+    }
+    if ((options.engine != "megascan" && options.engine != "dpdk_hash" &&
+         options.engine != "daachorse") ||
+        (options.daac_prefilter != "true" && options.daac_prefilter != "false") ||
+        (options.dpdk_hash_function != "default" && options.dpdk_hash_function != "crc" &&
+         options.dpdk_hash_function != "jhash") || options.dpdk_mem_mb == 0) {
+        std::cerr << "无效的 engine、daac-prefilter、dpdk-hash-function 或 dpdk-mem-mb。\n";
+        return 1;
     }
     if (options.out_dir.empty() && !options.machine.empty()) {
         std::string kind = options.action == "full" ? "full" : options.action;
@@ -1169,6 +1272,12 @@ static int parse_options(int argc, char **argv, Options &options)
         if (options.left_env.empty()) options.left_env = options.work_root + "/results/" + kind + "/920/env.log";
         if (options.right_env.empty()) options.right_env = options.work_root + "/results/" + kind + "/hg/env.log";
         if (options.compare_output.empty()) options.compare_output = options.work_root + "/results/" + kind + "/920_vs_hg.csv";
+    }
+    if (options.action == "compare-engines") {
+        if (options.left_result.empty() || options.right_result.empty() || options.compare_output.empty()) {
+            std::cerr << "compare-engines 需要 --baseline-result、--engine-result 和 --output。\n";
+            return 1;
+        }
     }
     if (options.trials == 0 || options.trials % 2 == 0) {
         std::cerr << "trials 必须是大于等于 1 的奇数。\n";
@@ -1190,6 +1299,11 @@ extern "C" int demo_run_920hg_workflow(int argc, char **argv)
     if (options.action == "quick") return benchmark_matrix(options, false, true);
     if (options.action == "profile") return profile_matrix(options);
     if (options.action == "summarize") return demo_920hg_summarize(options.out_dir);
+    if (options.action == "compare-engines") {
+        mkdir_p(dirname_of(options.compare_output));
+        return demo_920hg_compare_engines(options.left_result, options.right_result,
+                                          options.compare_output);
+    }
     if (options.action == "compare-single" || options.action == "compare-full") {
         mkdir_p(dirname_of(options.compare_output));
         return demo_920hg_compare(options.left_result, options.right_result,

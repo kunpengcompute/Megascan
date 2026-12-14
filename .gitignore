@@ -8,3 +8,8 @@ unpack_open_source/
 
 !test/demo/
 !test/demo/**
+outputs/
+
+# Local HASH performance reports and measurement artifacts
+/docs/zh/hash_optimization_950_report.md
+/docs/zh/hash_optimization_950_results/

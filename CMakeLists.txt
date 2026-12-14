@@ -1,6 +1,26 @@
 cmake_minimum_required(VERSION 3.22.0)
 project(Megascan C)
+include(CTest)
 
-add_subdirectory(ms)
+option(MS_BUILD_BASELINE_BENCHMARK "Build the standalone demo benchmark and optional engines" OFF)
+option(MS_BENCHMARK_USE_EXISTING_MS "Link the benchmark to an existing output/lib/libms.so" OFF)
+if(MS_BENCHMARK_USE_EXISTING_MS)
+    if(NOT MS_BUILD_BASELINE_BENCHMARK)
+        message(FATAL_ERROR "MS_BENCHMARK_USE_EXISTING_MS requires MS_BUILD_BASELINE_BENCHMARK")
+    endif()
+    if(NOT EXISTS "${CMAKE_SOURCE_DIR}/output/lib/libms.so")
+        message(FATAL_ERROR "An existing output/lib/libms.so is required")
+    endif()
+    add_library(ms SHARED IMPORTED GLOBAL)
+    set_target_properties(ms PROPERTIES
+        IMPORTED_LOCATION "${CMAKE_SOURCE_DIR}/output/lib/libms.so")
+else()
+    add_subdirectory(ms)
+endif()
+
+if(MS_BUILD_BASELINE_BENCHMARK)
+    set(MS_DEMO_BENCHMARK_ONLY ON)
+    add_subdirectory(test/demo)
+endif()
 
 set(CMAKE_INSTALL_PREFIX '')

@@ -18,6 +18,7 @@
 #define MS_MEMCPY_FAIL (-6)
 #define MS_NOT_SUPPORTED (-7)
 #define MS_STREAM_STALE (-8)
+#define MS_READ_ONLY (-9)
 
 #define MS_FLAG_NONE 0u
 #define MS_FLAG_COMBINATION 1u
